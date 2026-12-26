@@ -664,12 +664,33 @@ pub(crate) fn text_diagnostic(format: AssetFormat, data: &[u8]) -> Option<text::
     }
 }
 
-pub(crate) fn unstructured_text_wrapper_spans(
+pub(crate) use text::WrapperMatches as TextWrapperMatches;
+
+/// The signed data-hash exclusions that match an unstructured-text wrapper
+/// under `rules`, at most one per wrapper.
+pub(crate) fn unstructured_text_wrapper_matches(
     data: &[u8],
     rules: TextLocatorRules,
-) -> Result<Vec<DataHashExclusion>, FormatError> {
-    text::unstructured_wrapper_spans(data, rules)
+    exclusions: &[(usize, usize)],
+) -> Result<TextWrapperMatches, FormatError> {
+    text::unstructured_wrapper_matches(data, rules, exclusions)
 }
+
+pub(crate) use text::{
+    is_selector_run as text_is_selector_run, UpdateStoreSpans as TextUpdateStoreSpans,
+};
+
+/// The store spans for resizing an unstructured-text wrapper exclusion after
+/// update manifests under the 2.4 rules (see
+/// `text::unstructured_update_store_spans`).
+pub(crate) fn unstructured_text_update_store_spans(
+    data: &[u8],
+) -> Result<Option<TextUpdateStoreSpans>, FormatError> {
+    text::unstructured_update_store_spans(data)
+}
+
+#[cfg(test)]
+pub(crate) use text::v2_5_padding;
 
 /// A remote C2PA Manifest Store declaration read out of the asset's bytes.
 ///
@@ -769,22 +790,27 @@ pub(crate) fn carrier_placement_error(
 }
 
 /// Placement rules that are new or changed in C2PA 2.5 and that a validator
-/// can observe: PNG `caBX` before `IDAT` (a "shall" in 2.5, a recommendation
-/// in 2.4), the 2.5 BMFF manifest-box positions (adjacent to `moov` allowed),
-/// and the 2.5 TIFF locator (first or last IFD). Rules unchanged from 2.4 keep
+/// can observe: the 2.5 BMFF manifest-box positions (adjacent to `moov`
+/// allowed), the 2.5 TIFF locator (first or last IFD), and WARC record
+/// placement. PNG `caBX` before `IDAT` (a "shall" for 2.5 generators, a
+/// recommendation in 2.4) is read with [`png_late_cabx`], because the
+/// validator's posture decides its severity. Rules unchanged from 2.4 keep
 /// their 2.4 scope in [`carrier_placement_error`].
 pub(crate) fn carrier_placement_error_v2_5(
     format: AssetFormat,
     data: &[u8],
 ) -> Result<Option<&'static str>, FormatError> {
     match format {
-        AssetFormat::Png => png::placement_error_v2_5(data),
         AssetFormat::Tiff => tiff::placement_error_v2_5(data),
         AssetFormat::Warc => warc::placement_error(data),
         AssetFormat::Bmff => bmff::placement_error_v2_5(data),
         _ => Ok(None),
     }
 }
+
+pub(crate) use png::{
+    late_cabx as png_late_cabx, LateCabx as PngLateCabx, CABX_AFTER_IDAT as PNG_CABX_AFTER_IDAT,
+};
 
 /// Remove zero-filled capacity reserved after a complete top-level JUMBF box.
 ///

@@ -192,3 +192,259 @@ fn unresolved_xml_comment_carriage_is_not_admitted_as_2_5() {
         assert_eq!(error.code(), "unsupported_mime");
     }
 }
+
+fn workspace_file(relative: &str) -> Vec<u8> {
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)).expect("fixture")
+}
+
+fn codes(bucket: &[encypher_c2pa::VerificationStatus]) -> Vec<&str> {
+    bucket.iter().map(|status| status.code.as_str()).collect()
+}
+
+/// Text signed by contentauth c2pa-rs with `0x10` padding (C2PA 2.5 A.8.5.2)
+/// verifies under the default and every policy that reads `text/plain`.
+/// `text/plain` is outside the 2.2 MIME set, so 2.2 refuses the type itself.
+#[test]
+fn c2pa_rs_text_with_0x10_padding_verifies_under_every_text_policy() {
+    let asset =
+        workspace_file("src/c2pa-validate/tests/fixtures/c2pa-rs-text/unstructured_pad0x10.txt");
+    for spec in [None, Some("2.4"), Some("2.5")] {
+        let report = verify_with_options(&asset, "text/plain", &options(spec)).unwrap();
+        assert!(report.present, "{spec:?}");
+        assert_eq!(
+            report.integrity, "valid",
+            "{spec:?}: {:?}",
+            report.validation_results.failure
+        );
+        assert_eq!(report.hard_binding, "match", "{spec:?}");
+        assert_eq!(report.validation_state, "Valid", "{spec:?}");
+    }
+    let error = verify_with_options(&asset, "text/plain", &options(Some("2.2"))).unwrap_err();
+    assert_eq!(error.code(), "unsupported_mime");
+}
+
+/// The status the regular 2.5 posture reports for a PNG whose `caBX` chunk
+/// follows its `IDAT` chunks.
+const PNG_CABX_AFTER_IDAT: &str = "com.encypher.manifest.png.caBXAfterIDAT";
+
+/// An Encypher-signed PNG from the CAWG corpus, written by the 2.4 writer
+/// with `caBX` after `IDAT`, verified with the corpus's own claim allow list
+/// at its fixed validation time.
+fn late_cabx_png_options(spec: Option<&str>, strict: bool) -> (Vec<u8>, VerifyOptions) {
+    const CORPUS: &str = "../../tests/vectors/cawg/generated/identity-1.2/";
+    let asset = workspace_file(&format!("{CORPUS}assets/x509-es256-png.png"));
+    let mut options = options(spec);
+    options.strict_conformance = strict;
+    options.no_default_trust = true;
+    options.validation_time = Some("2026-08-06T00:00:00Z".into());
+    options.allowed_list_pem = Some(
+        String::from_utf8(workspace_file(&format!("{CORPUS}trust/claim-allowed.pem"))).unwrap(),
+    );
+    (asset, options)
+}
+
+fn chunk_types(png: &[u8]) -> Vec<String> {
+    let mut types = Vec::new();
+    let mut at = 8;
+    while at + 8 <= png.len() {
+        let length = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+        types.push(String::from_utf8_lossy(&png[at + 4..at + 8]).into_owned());
+        at += 12 + length;
+    }
+    types
+}
+
+#[test]
+fn png_cabx_after_idat_is_informational_in_regular_2_5_and_a_failure_in_strict_2_5() {
+    let (asset, regular) = late_cabx_png_options(Some("2.5"), false);
+    let types = chunk_types(&asset);
+    let idat = types.iter().position(|kind| kind == "IDAT").unwrap();
+    let cabx = types.iter().position(|kind| kind == "caBX").unwrap();
+    assert!(
+        cabx > idat,
+        "the fixture carries caBX after IDAT: {types:?}"
+    );
+
+    let report = verify_with_options(&asset, "image/png", &regular).unwrap();
+    assert_eq!(report.profile, C2PA_PROFILE_2_5);
+    assert_eq!(
+        report.validation_state, "Trusted",
+        "{:?}",
+        report.validation_results.failure
+    );
+    assert_eq!(report.integrity, "valid");
+    assert!(codes(&report.validation_results.informational).contains(&PNG_CABX_AFTER_IDAT));
+    assert!(!codes(&report.validation_results.failure).contains(&"general.error"));
+    assert_eq!(
+        report.manifest_report["validation_results"]["activeManifest"]["informational"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|status| status["code"] == PNG_CABX_AFTER_IDAT)
+            .count(),
+        1,
+        "the reader report carries the status once"
+    );
+
+    let (asset, strict) = late_cabx_png_options(Some("2.5"), true);
+    let report = verify_with_options(&asset, "image/png", &strict).unwrap();
+    assert_eq!(report.validation_state, "Invalid");
+    assert_eq!(report.integrity, "invalid");
+    let failure = &report.validation_results.failure;
+    assert!(
+        failure.iter().any(|status| status.code == "general.error"
+            && status.explanation == "PNG caBX chunk does not precede the IDAT chunks"),
+        "{failure:?}"
+    );
+    assert!(!codes(&report.validation_results.informational).contains(&PNG_CABX_AFTER_IDAT));
+}
+
+#[test]
+fn png_cabx_after_idat_is_unchanged_under_2_4() {
+    let (asset, default) = late_cabx_png_options(None, false);
+    let (_, explicit) = late_cabx_png_options(Some("2.4"), false);
+    let report = verify_with_options(&asset, "image/png", &default).unwrap();
+    let explicit = verify_with_options(&asset, "image/png", &explicit).unwrap();
+    assert_eq!(report.to_json().unwrap(), explicit.to_json().unwrap());
+    assert_eq!(
+        report.validation_state, "Trusted",
+        "{:?}",
+        report.validation_results.failure
+    );
+    assert!(!codes(&report.validation_results.informational).contains(&PNG_CABX_AFTER_IDAT));
+
+    for spec in [None, Some("2.2")] {
+        let (_, strict) = late_cabx_png_options(spec, true);
+        let report = verify_with_options(&asset, "image/png", &strict).unwrap();
+        assert!(
+            !report
+                .validation_results
+                .failure
+                .iter()
+                .any(|status| status.explanation
+                    == "PNG caBX chunk does not precede the IDAT chunks"),
+            "{spec:?}: 2.2 and 2.4 only recommend the position"
+        );
+        assert!(!codes(&report.validation_results.informational).contains(&PNG_CABX_AFTER_IDAT));
+    }
+}
+
+/// Each chunk of `png` as `(type, start, end)`, `end` past its CRC.
+fn chunks(png: &[u8]) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = 8;
+    while at + 8 <= png.len() {
+        let length = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+        let end = at + 12 + length;
+        out.push((
+            String::from_utf8_lossy(&png[at + 4..at + 8]).into_owned(),
+            at,
+            end,
+        ));
+        at = end;
+    }
+    out
+}
+
+/// Only a PNG with exactly one `caBX` chunk gets the informational downgrade.
+/// A second store, right behind the first or ahead of the image data, keeps
+/// the 1.10.0 `general.error` failure under regular 2.5.
+#[test]
+fn duplicate_png_stores_stay_a_placement_failure_under_regular_2_5() {
+    let (asset, regular) = late_cabx_png_options(Some("2.5"), false);
+    let layout = chunks(&asset);
+    let &(_, cabx_start, cabx_end) = layout.iter().find(|(kind, ..)| kind == "caBX").unwrap();
+    let &(_, idat_start, _) = layout.iter().find(|(kind, ..)| kind == "IDAT").unwrap();
+    let cabx = &asset[cabx_start..cabx_end];
+
+    let mut adjacent = asset[..cabx_end].to_vec();
+    adjacent.extend_from_slice(cabx);
+    adjacent.extend_from_slice(&asset[cabx_end..]);
+    let mut early_and_late = asset[..idat_start].to_vec();
+    early_and_late.extend_from_slice(cabx);
+    early_and_late.extend_from_slice(&asset[idat_start..]);
+
+    for (name, png) in [("adjacent", adjacent), ("early and late", early_and_late)] {
+        assert_eq!(
+            chunk_types(&png)
+                .iter()
+                .filter(|kind| *kind == "caBX")
+                .count(),
+            2,
+            "{name}"
+        );
+        let report = verify_with_options(&png, "image/png", &regular).unwrap();
+        assert_eq!(report.validation_state, "Invalid", "{name}");
+        assert!(
+            report
+                .validation_results
+                .failure
+                .iter()
+                .any(|status| status.code == "general.error"
+                    && status.explanation == "PNG caBX chunk does not precede the IDAT chunks"),
+            "{name}: {:?}",
+            report.validation_results.failure
+        );
+        assert!(
+            !codes(&report.validation_results.informational).contains(&PNG_CABX_AFTER_IDAT),
+            "{name}"
+        );
+    }
+}
+
+/// A structurally broken PNG with a late `caBX` chunk is refused under regular
+/// 2.5 exactly as under 2.4; the downgrade never turns it into a note.
+#[test]
+fn a_truncated_png_with_a_late_store_is_refused_as_under_2_4() {
+    let (asset, regular) = late_cabx_png_options(Some("2.5"), false);
+    let (_, default) = late_cabx_png_options(None, false);
+    let truncated = &asset[..asset.len() - 2];
+    let v2_5 = verify_with_options(truncated, "image/png", &regular).unwrap_err();
+    let v2_4 = verify_with_options(truncated, "image/png", &default).unwrap_err();
+    assert_eq!(v2_5.code(), v2_4.code());
+    assert_eq!(v2_5.to_string(), v2_4.to_string());
+}
+
+/// A store between two `IDAT` chunks splits the image data PNG requires to be
+/// consecutive. Regular 2.5 keeps the 1.10.0 `general.error` for it; 2.4,
+/// which never checked PNG placement, is unchanged.
+#[test]
+fn a_store_between_idat_chunks_stays_a_placement_failure_under_regular_2_5() {
+    let (asset, regular) = late_cabx_png_options(Some("2.5"), false);
+    let (_, default) = late_cabx_png_options(None, false);
+    let layout = chunks(&asset);
+    let &(_, idat_start, idat_end) = layout.iter().find(|(kind, ..)| kind == "IDAT").unwrap();
+    let &(_, _, cabx_end) = layout.iter().find(|(kind, ..)| kind == "caBX").unwrap();
+    let mut interleaved = asset[..cabx_end].to_vec();
+    interleaved.extend_from_slice(&asset[idat_start..idat_end]);
+    interleaved.extend_from_slice(&asset[cabx_end..]);
+    assert_eq!(
+        chunk_types(&interleaved),
+        ["IHDR", "IDAT", "caBX", "IDAT", "IEND"]
+    );
+
+    let report = verify_with_options(&interleaved, "image/png", &regular).unwrap();
+    assert_eq!(report.validation_state, "Invalid");
+    assert!(
+        report
+            .validation_results
+            .failure
+            .iter()
+            .any(|status| status.code == "general.error"
+                && status.explanation == "PNG caBX chunk does not precede the IDAT chunks"),
+        "{:?}",
+        report.validation_results.failure
+    );
+    assert!(!codes(&report.validation_results.informational).contains(&PNG_CABX_AFTER_IDAT));
+
+    let report = verify_with_options(&interleaved, "image/png", &default).unwrap();
+    assert!(
+        !report
+            .validation_results
+            .failure
+            .iter()
+            .any(|status| status.code == "general.error"),
+        "2.4 applies no PNG placement rule: {:?}",
+        report.validation_results.failure
+    );
+}

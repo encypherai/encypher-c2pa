@@ -295,7 +295,10 @@ pub struct VerifyOptions {
     /// the C2PA 2.4 Conformance Program posture, including its upgraded SHOULD
     /// requirements. Under the 2.5 policy it selects conformance mode with the
     /// core-spec compliance bar and strict diagnostics; it does not claim
-    /// certified scope or an unpublished 2.5 Conformance Program. The flag
+    /// certified scope or an unpublished 2.5 Conformance Program, and it
+    /// refuses a PNG whose `caBX` chunk follows the `IDAT` chunks, which the
+    /// regular 2.5 posture reports with the informational
+    /// `com.encypher.manifest.png.caBXAfterIDAT`. The flag
     /// also requires CAWG Identity 1.3 deterministic `signer_payload` CBOR; the
     /// default accepts the CAWG 1.1 field order with
     /// `com.encypher.cawg.legacyProfile`.

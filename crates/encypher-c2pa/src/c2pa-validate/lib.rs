@@ -118,6 +118,7 @@ use crate::c2pa_trust::{
 use serde::Serialize;
 use serde_json::{json, Map, Value as Json};
 use sha2::{Digest, Sha256, Sha384, Sha512};
+use std::borrow::Cow;
 use thiserror::Error;
 use time::OffsetDateTime;
 use unicode_normalization::UnicodeNormalization;
@@ -1135,11 +1136,29 @@ fn verify_with_fragments_mode_and_expected_seeks(
     }
 
     // Placement: the 2.4 rules are a conformance-mode observation. The 2.5
-    // policy applies the placement rules 2.5 makes normative or changes (PNG
-    // `caBX` before `IDAT`, the 2.5 BMFF positions, the TIFF first-or-last
-    // IFD locator) in its own regular posture; a container the placement
-    // reader cannot parse is left to the extractor, which reports it.
-    let placement = if spec25::applies(input.profile) {
+    // policy applies the placement rules 2.5 makes normative or changes (the
+    // 2.5 BMFF positions, the TIFF first-or-last IFD locator) in its own
+    // regular posture; a container the placement reader cannot parse is left
+    // to the extractor, which reports it. PNG `caBX` before `IDAT` is a 2.5
+    // generator rule with no validator step: in the regular posture exactly
+    // one `caBX` chunk, after the last `IDAT`, is noted
+    // (`spec25::PNG_CABX_AFTER_IDAT`); several chunks, or a `caBX` between
+    // `IDAT` chunks, stay `general.error`, as does any late chunk in strict
+    // 2.5.
+    let mut png_placement_note = None;
+    let placement = if spec25::applies(input.profile) && format == AssetFormat::Png {
+        use crate::c2pa_formats::{PngLateCabx, PNG_CABX_AFTER_IDAT};
+        match crate::c2pa_formats::png_late_cabx(input.data) {
+            Ok(PngLateCabx::Sole) if input.profile.mode != OperatingMode::Conformance => {
+                png_placement_note = Some(PNG_CABX_AFTER_IDAT);
+                None
+            }
+            Ok(PngLateCabx::Sole | PngLateCabx::Multiple | PngLateCabx::Interleaved) => {
+                Some(Ok(PNG_CABX_AFTER_IDAT))
+            }
+            Ok(PngLateCabx::None) | Err(_) => None,
+        }
+    } else if spec25::applies(input.profile) {
         match crate::c2pa_formats::carrier_placement_error_v2_5(format, input.data) {
             Ok(Some(detail)) => Some(Ok(detail)),
             Ok(None) | Err(_) => None,
@@ -1327,6 +1346,9 @@ fn verify_with_fragments_mode_and_expected_seeks(
         if out_of_scope {
             note_out_of_scope(&mut out, input.mime, input.profile);
         }
+        if let Some(detail) = png_placement_note {
+            note_png_placement(&mut out, detail);
+        }
         pdf_history::attach(
             &mut out,
             input,
@@ -1365,6 +1387,9 @@ fn verify_with_fragments_mode_and_expected_seeks(
     stamp_manifest_store_hash(&mut out, &store_bytes);
     if out_of_scope {
         note_out_of_scope(&mut out, input.mime, input.profile);
+    }
+    if let Some(detail) = png_placement_note {
+        note_png_placement(&mut out, detail);
     }
     // crJSON is emitted only in strict-debug mode. It carries the validation
     // results so the document can be evaluated directly by the C2PA
@@ -1480,6 +1505,21 @@ fn note_out_of_scope(out: &mut VerifyOutput, mime: &str, profile: EngineProfile)
             "provenance_verdict".to_string(),
             provenance_verdict_json(&out.results, present, profile),
         );
+    }
+}
+
+/// Record the regular 2.5 posture's PNG placement note
+/// ([`spec25::PNG_CABX_AFTER_IDAT`]). Informational statuses never change
+/// `validation_state` or the provenance verdict, so only `validation_results`
+/// is restated.
+fn note_png_placement(out: &mut VerifyOutput, detail: &str) {
+    out.results.push_informational(
+        spec25::PNG_CABX_AFTER_IDAT,
+        String::new(),
+        format!("{detail}; C2PA 2.5 requires claim generators to place it first"),
+    );
+    if let Some(obj) = out.report_json.as_object_mut() {
+        restate_validation_results(obj, &out.results);
     }
 }
 
@@ -7741,149 +7781,264 @@ fn verify_primary_hard_binding(
     // a plain file-minus-exclusions digest; delegate to the format crate so
     // sign and verify share byte-exact semantics. `c2pa.hash.data` excludes
     // explicit byte ranges.
-    let actual: Option<Vec<u8>> = if is_bmff {
-        crate::c2pa_formats::bmff_hash_with_exclusions(data, alg, &bmff_exclusions).ok()
-    } else {
-        let exclusions = match exclusions::parse_data(hash_data.get("exclusions"), data.len()) {
-            Ok(exclusions) => exclusions,
-            Err(exclusions::RangeError::Malformed) => {
-                results.push_failure(
-                    ASSERTION_DATA_HASH_MALFORMED,
-                    url,
-                    "data-hash exclusions are malformed, unsorted, or overlapping".into(),
-                );
-                return;
+    if is_bmff {
+        let actual =
+            crate::c2pa_formats::bmff_hash_with_exclusions(data, alg, &bmff_exclusions).ok();
+        if matches!((&actual, expected), (Some(a), Some(e)) if a.as_slice() == e) {
+            // Exactly one hard binding is operative, so a match completes
+            // content validation for this claim.
+            if !binding_compromised {
+                results.push_success(match_code, url, "asset hash valid".into());
             }
-            Err(exclusions::RangeError::Mismatch) => {
-                results.push_failure(
-                    ASSERTION_DATA_HASH_MISMATCH,
-                    url,
-                    "data-hash exclusion extends beyond the asset".into(),
-                );
-                return;
-            }
-        };
-        if matches!(format, AssetFormat::ExternalMedia | AssetFormat::Opaque)
-            && !exclusions.is_empty()
-        {
+            return;
+        }
+        // The sole operative hard binding did not match.
+        results.push_failure(mismatch_code, url, "asset hash mismatch".into());
+        return;
+    }
+    let exclusions = match exclusions::parse_data(hash_data.get("exclusions"), data.len()) {
+        Ok(exclusions) => exclusions,
+        Err(exclusions::RangeError::Malformed) => {
             results.push_failure(
                 ASSERTION_DATA_HASH_MALFORMED,
                 url,
-                "detached-only media cannot exclude asset bytes".into(),
+                "data-hash exclusions are malformed, unsorted, or overlapping".into(),
             );
             return;
         }
-        let carrier = if rendition == update_manifest::StoreRendition::Detached {
-            None
-        } else {
-            crate::c2pa_formats::compute_data_hash_exclusions_for_spec(
-                format,
-                data,
-                profile.version,
-            )
+        Err(exclusions::RangeError::Mismatch) => {
+            results.push_failure(
+                ASSERTION_DATA_HASH_MISMATCH,
+                url,
+                "data-hash exclusion extends beyond the asset".into(),
+            );
+            return;
+        }
+    };
+    if matches!(format, AssetFormat::ExternalMedia | AssetFormat::Opaque) && !exclusions.is_empty()
+    {
+        results.push_failure(
+            ASSERTION_DATA_HASH_MALFORMED,
+            url,
+            "detached-only media cannot exclude asset bytes".into(),
+        );
+        return;
+    }
+    let carrier = if rendition == update_manifest::StoreRendition::Detached {
+        None
+    } else {
+        crate::c2pa_formats::compute_data_hash_exclusions_for_spec(format, data, profile.version)
             .ok()
-        };
-        // C2PA 2.4, Validating a data hash: an update manifest grows the store
-        // the standard claim signed around, so the store exclusion takes the
-        // store's current length and later exclusions shift by the difference.
-        let exclusions = match rendition {
-            update_manifest::StoreRendition::AsSigned
-            | update_manifest::StoreRendition::Detached => exclusions,
-            update_manifest::StoreRendition::WithUpdates => {
-                let adjusted = carrier.as_deref().and_then(|carrier| {
-                    update_manifest::adjust_exclusions_for_updates(&exclusions, carrier, data.len())
-                });
-                let Some(adjusted) = adjusted else {
-                    results.push_failure(
-                        ASSERTION_DATA_HASH_MISMATCH,
-                        url,
-                        "data-hash exclusions cannot be adjusted for the updated manifest store"
-                            .into(),
-                    );
-                    return;
-                };
-                adjusted
-            }
-        };
-        if !exclusions.is_empty() {
-            if let Some(carrier) = carrier.as_deref() {
-                match inspect_data_hash_exclusions(format, data, &exclusions, carrier) {
-                    Ok(has_additional) => {
-                        if has_additional {
-                            results.push_informational(
-                                ASSERTION_DATA_HASH_ADDITIONAL_EXCLUSIONS_PRESENT,
-                                url.clone(),
-                                "data-hash assertion excludes bytes outside the manifest carrier"
-                                    .into(),
-                            );
-                        }
+    };
+    let text_rules = (format == AssetFormat::TextUnstructured
+        && rendition != update_manifest::StoreRendition::Detached)
+        .then(|| spec25::text_rules(profile));
+    // C2PA 2.4, Validating a data hash: an update manifest grows the store
+    // the standard claim signed around, so the store exclusion takes the
+    // store's current length and later exclusions shift by the difference.
+    // Under the 2.4 text rules the store's current length is the end 1.10.0
+    // measured; only if that plan fails is the wrapper padded to exactly the
+    // padded-wrapper length tried, once. No other end is searched.
+    let mut padded_target = None;
+    let primary = match rendition {
+        update_manifest::StoreRendition::AsSigned | update_manifest::StoreRendition::Detached => {
+            Some(DataHashPlan {
+                exclusions: Cow::Borrowed(exclusions.as_slice()),
+                carrier: carrier.as_deref().map(Cow::Borrowed),
+            })
+        }
+        update_manifest::StoreRendition::WithUpdates => {
+            let store_span = if text_rules == Some(crate::c2pa_formats::TextLocatorRules::V2_4) {
+                match crate::c2pa_formats::unstructured_text_update_store_spans(data) {
+                    Ok(Some(spans)) => {
+                        padded_target = spans.padded_target;
+                        Some(vec![spans.legacy])
                     }
-                    Err(why) => {
-                        results.push_failure(ASSERTION_DATA_HASH_MISMATCH, url, why);
+                    Ok(None) => carrier,
+                    Err(_) => {
+                        results.push_failure(
+                            ASSERTION_DATA_HASH_MALFORMED,
+                            url,
+                            "unstructured text is not valid UTF-8".into(),
+                        );
                         return;
                     }
                 }
-            }
-        }
-        if format == AssetFormat::TextUnstructured
-            && rendition != update_manifest::StoreRendition::Detached
-        {
-            let wrappers = match crate::c2pa_formats::unstructured_text_wrapper_spans(
-                data,
-                spec25::text_rules(profile),
-            ) {
-                Ok(wrappers) => wrappers,
-                Err(_) => {
-                    results.push_failure(
-                        ASSERTION_DATA_HASH_MALFORMED,
-                        url,
-                        "unstructured text is not valid UTF-8".into(),
-                    );
-                    return;
-                }
+            } else {
+                carrier
             };
-            let matching_wrappers = wrappers
-                .iter()
-                .filter(|wrapper| exclusions.contains(&(wrapper.start, wrapper.length)))
-                .count();
-            if matching_wrappers == 0 {
-                results.push_failure(
-                    ASSERTION_DATA_HASH_MALFORMED,
-                    url,
-                    "data-hash exclusions do not exactly match a text manifest wrapper".into(),
-                );
-                return;
-            }
-            if matching_wrappers > 1 {
-                results.push_failure(
-                    "manifest.text.multipleWrappers",
-                    url,
-                    "more than one text manifest wrapper matches the data-hash exclusions".into(),
-                );
-                return;
-            }
-            match hash_normalized_unstructured_text(alg, data, &exclusions) {
-                Ok(hash) => hash,
-                Err(detail) => {
-                    results.push_failure(ASSERTION_DATA_HASH_MALFORMED, url, detail.into());
-                    return;
-                }
-            }
-        } else {
-            hash_with_exclusions(alg, data, &exclusions)
+            store_span.and_then(|span| {
+                Some(DataHashPlan {
+                    exclusions: Cow::Owned(update_manifest::adjust_exclusions_for_updates(
+                        &exclusions,
+                        &span,
+                        data.len(),
+                    )?),
+                    carrier: Some(Cow::Owned(span)),
+                })
+            })
         }
     };
-    let matched = matches!((&actual, expected), (Some(a), Some(e)) if a.as_slice() == e);
-    if matched {
-        // Exactly one hard binding is operative, so a match completes content
-        // validation for this claim.
-        if !binding_compromised {
-            results.push_success(match_code, url, "asset hash valid".into());
+    let primary_outcome = match primary {
+        Some(plan) => evaluate_data_hash_plan(format, data, alg, &plan, text_rules),
+        None => Err((
+            ASSERTION_DATA_HASH_MISMATCH,
+            "data-hash exclusions cannot be adjusted for the updated manifest store".into(),
+        )),
+    };
+    let mut matched = match &primary_outcome {
+        Ok((Some(actual), has_additional)) if expected == Some(actual.as_slice()) => {
+            Some(("asset hash valid", *has_additional))
         }
-        return;
+        _ => None,
+    };
+    if matched.is_none() {
+        if let Some(plan) =
+            padded_target.and_then(|span| padded_target_plan(data, &exclusions, span))
+        {
+            if let Ok((Some(actual), has_additional)) =
+                evaluate_data_hash_plan(format, data, alg, &plan, text_rules)
+            {
+                if expected == Some(actual.as_slice()) {
+                    matched = Some((
+                        "asset hash valid; the updated store exclusion is the wrapper padded to the padded wrapper length",
+                        has_additional,
+                    ));
+                }
+            }
+        }
     }
-    // The sole operative hard binding did not match.
-    results.push_failure(mismatch_code, url, "asset hash mismatch".into());
+    let has_additional = match (&matched, &primary_outcome) {
+        (Some((_, has_additional)), _) | (None, Ok((_, has_additional))) => *has_additional,
+        (None, Err(_)) => false,
+    };
+    if has_additional {
+        results.push_informational(
+            ASSERTION_DATA_HASH_ADDITIONAL_EXCLUSIONS_PRESENT,
+            url.clone(),
+            "data-hash assertion excludes bytes outside the manifest carrier".into(),
+        );
+    }
+    match (matched, primary_outcome) {
+        (Some((explanation, _)), _) => {
+            // Exactly one hard binding is operative, so a match completes
+            // content validation for this claim.
+            if !binding_compromised {
+                results.push_success(match_code, url, explanation.into());
+            }
+        }
+        // No plan matched: report the first plan, which is the 1.10.0 one.
+        (None, Err((code, why))) => results.push_failure(code, url, why),
+        // The sole operative hard binding did not match.
+        (None, Ok(_)) => results.push_failure(mismatch_code, url, "asset hash mismatch".into()),
+    }
+}
+
+/// The update-manifest plan that resizes the signed store exclusion to the
+/// wrapper padded to exactly the padded-wrapper length (`span`). It stands
+/// only if every exclusion after the store's, which the resize shifts, still
+/// covers nothing but variation selectors, so a resize can never move a
+/// marker's exclusion onto visible text. Exclusions before the wrapper do
+/// not move and are not checked.
+fn padded_target_plan<'a>(
+    data: &[u8],
+    signed: &[(usize, usize)],
+    span: crate::c2pa_formats::DataHashExclusion,
+) -> Option<DataHashPlan<'a>> {
+    let adjusted = update_manifest::adjust_exclusions_for_updates(
+        signed,
+        std::slice::from_ref(&span),
+        data.len(),
+    )?;
+    adjusted
+        .iter()
+        .filter(|(start, _)| *start > span.start)
+        .all(|&(start, length)| crate::c2pa_formats::text_is_selector_run(data, start, length))
+        .then(|| DataHashPlan {
+            exclusions: Cow::Owned(adjusted),
+            carrier: Some(Cow::Owned(vec![span])),
+        })
+}
+
+/// One `c2pa.hash.data` exclusion plan.
+struct DataHashPlan<'a> {
+    exclusions: Cow<'a, [(usize, usize)]>,
+    /// The located manifest carrier for the exclusion-content check.
+    carrier: Option<Cow<'a, [crate::c2pa_formats::DataHashExclusion]>>,
+}
+
+/// A plan's digest and whether additional exclusions were present, or the
+/// failure code and explanation.
+type DataHashPlanOutcome = Result<(Option<Vec<u8>>, bool), (&'static str, String)>;
+
+/// Evaluate one exclusion plan: the unstructured-text wrapper match (when
+/// `text_rules` is set), the exclusion-content check, and the digest.
+fn evaluate_data_hash_plan(
+    format: AssetFormat,
+    data: &[u8],
+    alg: &str,
+    plan: &DataHashPlan,
+    text_rules: Option<crate::c2pa_formats::TextLocatorRules>,
+) -> DataHashPlanOutcome {
+    let exclusions: &[(usize, usize)] = &plan.exclusions;
+    // Unstructured text: the signed exclusion decides where a wrapper ends
+    // (see `unstructured_wrapper_matches`). Under the 2.2 and 2.4 rules the
+    // matched exclusion becomes the carrier for the content check, but only
+    // when it belongs to the wrapper the manifest store was read from; the
+    // 2.5 rules fix the range to the whole selector run and keep the
+    // located carrier.
+    let text = match text_rules {
+        Some(rules) => Some(
+            crate::c2pa_formats::unstructured_text_wrapper_matches(data, rules, exclusions)
+                .map_err(|_| {
+                    (
+                        ASSERTION_DATA_HASH_MALFORMED,
+                        "unstructured text is not valid UTF-8".to_string(),
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    let carrier = match (&text, text_rules) {
+        (Some(matches), Some(crate::c2pa_formats::TextLocatorRules::V2_4))
+            if matches.covers_selected =>
+        {
+            Some(matches.matched.as_slice())
+        }
+        _ => plan.carrier.as_deref(),
+    };
+    let mut has_additional = false;
+    if !exclusions.is_empty() {
+        if let Some(carrier) = carrier {
+            has_additional = inspect_data_hash_exclusions(format, data, exclusions, carrier)
+                .map_err(|why| (ASSERTION_DATA_HASH_MISMATCH, why))?;
+        }
+    }
+    let Some(matches) = text else {
+        return Ok((hash_with_exclusions(alg, data, exclusions), has_additional));
+    };
+    if matches.matched.is_empty() {
+        return Err((
+            ASSERTION_DATA_HASH_MALFORMED,
+            "data-hash exclusions do not exactly match a text manifest wrapper".into(),
+        ));
+    }
+    if matches.matched.len() > 1 {
+        return Err((
+            "manifest.text.multipleWrappers",
+            "more than one text manifest wrapper matches the data-hash exclusions".into(),
+        ));
+    }
+    if !matches.covers_selected {
+        return Err((
+            ASSERTION_DATA_HASH_MALFORMED,
+            "data-hash exclusions match a text wrapper other than the one carrying the manifest store"
+                .into(),
+        ));
+    }
+    hash_normalized_unstructured_text(alg, data, exclusions)
+        .map(|hash| (hash, has_additional))
+        .map_err(|detail| (ASSERTION_DATA_HASH_MALFORMED, detail.to_string()))
 }
 
 /// Inspect the declared `c2pa.hash.data` exclusion ranges against the asset's
@@ -9747,100 +9902,6 @@ fn canonical_collection_uri_member_for_policy(uri: &str, allow_directory: bool) 
 /// Inputs beyond this bound are rejected before the exclusion list is parsed
 /// or any asset bytes are hashed.
 const MAX_DATA_HASH_EXCLUSIONS: usize = 32_768;
-
-/// A.8 text-wrapper header size: 8 (magic) + 1 (version) + 4 (manifest length).
-const TEXT_WRAPPER_HEADER: usize = 13;
-
-/// The deterministic UTF-8 byte length of a PADDED A.8 wrapper for a manifest
-/// of `manifest_len` bytes (mirrors `c2pa_text::worst_case_wrapper_byte_length`,
-/// the padding target the engine's text embed always uses):
-/// `3 (U+FEFF) + (13 + manifest_len) * 4 + 6`.
-fn padded_wrapper_byte_length(manifest_len: usize) -> usize {
-    3 + (TEXT_WRAPPER_HEADER + manifest_len) * 4 + 6
-}
-
-/// Length-bounded C2PA A.8 text-wrapper measurement.
-///
-/// Returns the byte span `(start, length)` of the first valid wrapper in
-/// `text`, measured from the wrapper's own four-byte length field — never by
-/// consume-all-VS scanning — so a foreign selector run adjacent to the wrapper
-/// is never absorbed into the measured span:
-///
-/// 1. after `U+FEFF`, decode exactly `13 + manifest_len` payload selectors
-///    (header validated: magic, version, length);
-/// 2. then consume PADDING selectors only — byte values `0x00`/`0xFF`, the
-///    deterministic padded-wrapper alphabet — and only while the total span
-///    stays within [`padded_wrapper_byte_length`] for that manifest length.
-///
-/// An unpadded wrapper measures as header + manifest exactly; the engine's
-/// padded wrapper measures as its exact padded length, leaving any adjacent
-/// foreign run outside the span.
-fn locate_text_wrapper(text: &str) -> Option<(usize, usize)> {
-    const MAGIC: &[u8; 8] = b"C2PATXT\0";
-    const VERSION: u8 = 1;
-    let mut search_from = 0usize;
-    while let Some(rel) = text[search_from..].find('\u{feff}') {
-        let start = search_from + rel;
-        let mut pos = start + 3; // U+FEFF is 3 UTF-8 bytes
-        let mut payload: Vec<u8> = Vec::with_capacity(TEXT_WRAPPER_HEADER);
-        let mut manifest_len: Option<usize> = None;
-        let mut chars = text[pos..].chars();
-        // Phase 1+2: header, then exactly `manifest_len` manifest selectors.
-        loop {
-            match manifest_len {
-                Some(len) if payload.len() == TEXT_WRAPPER_HEADER + len => break,
-                _ => {}
-            }
-            let Some(b) = chars.next().and_then(text_standard::vs_to_byte) else {
-                // Selector run ends before the declared payload: not a valid
-                // wrapper at this U+FEFF; keep searching.
-                manifest_len = None;
-                break;
-            };
-            pos += text_standard::byte_to_vs(b).len_utf8();
-            payload.push(b);
-            if payload.len() == TEXT_WRAPPER_HEADER {
-                if &payload[0..8] != MAGIC || payload[8] != VERSION {
-                    manifest_len = None;
-                    break;
-                }
-                manifest_len =
-                    Some(
-                        u32::from_be_bytes([payload[9], payload[10], payload[11], payload[12]])
-                            as usize,
-                    );
-            }
-        }
-        if let Some(len) = manifest_len {
-            // Phase 3: padding selectors (0x00/0xFF), bounded by the
-            // deterministic padded-wrapper length. A foreign selector run
-            // beyond that bound is NOT part of the wrapper.
-            let bound = start + padded_wrapper_byte_length(len);
-            for c in text[pos..].chars() {
-                match text_standard::vs_to_byte(c) {
-                    Some(b) if (b == 0x00 || b == 0xFF) && pos + c.len_utf8() <= bound => {
-                        pos += c.len_utf8();
-                    }
-                    _ => break,
-                }
-            }
-            return Some((start, pos - start));
-        }
-        search_from = start + 3;
-    }
-    None
-}
-
-/// Public character-offset view of the C2PA A.8 text-wrapper locator.
-///
-/// Returns the half-open `[start, end)` scalar span of the first valid wrapper,
-/// or `None` when the text carries none.
-pub fn text_wrapper_char_span(text: &str) -> Option<(usize, usize)> {
-    let (start_b, len_b) = locate_text_wrapper(text)?;
-    let start_c = text[..start_b].chars().count();
-    let span_c = text[start_b..start_b + len_b].chars().count();
-    Some((start_c, start_c + span_c))
-}
 
 /// Maximum number of parts in one multi-asset assertion.
 const MAX_MULTI_ASSET_PARTS: usize = 4_096;
@@ -13332,7 +13393,7 @@ mod tests {
         assert!(!r.has_success(ASSERTION_DATA_HASH_MATCH));
         assert!(r.has_failure(ASSERTION_HASHED_URI_MISMATCH));
     }
-    // ---- length-bounded C2PA A.8 wrapper measurement ----
+    // ---- C2PA A.8 unstructured-text wrapper ranges ----
 
     fn padded_text_with_wrapper(carrier: &str) -> String {
         let manifest: Vec<u8> = (0u8..64)
@@ -13347,63 +13408,574 @@ mod tests {
         String::from_utf8(embedded).expect("utf8")
     }
 
+    /// The c2pa-rs `0x10`-padded text vector (see the fixture README).
+    const C2PA_RS_TEXT_PAD_0X10: &[u8] =
+        include_bytes!("tests/fixtures/c2pa-rs-text/unstructured_pad0x10.txt");
+
+    /// c2pa-rs pads with `0x00` then `0x10` (C2PA 2.5 A.8.5.2). The 2.2 and
+    /// 2.4 rules accept the signed exclusion over that padding, and the 2.5
+    /// rules take the whole run; 1.10.0's 2.4 rules stopped at the first
+    /// `0x10` and reported `assertion.dataHash.mismatch`.
     #[test]
-    fn locate_text_wrapper_measures_padded_engine_wrapper_exactly() {
-        let text = padded_text_with_wrapper("hello world");
-        let (start, len) = locate_text_wrapper(&text).expect("wrapper found");
-        assert_eq!(start, "hello world".len());
-        assert_eq!(
-            start + len,
-            text.len(),
-            "the padded wrapper spans to the end of the standalone text"
-        );
+    fn c2pa_rs_text_with_0x10_padding_verifies_under_every_rule_set() {
+        for version in [SpecVersion::V2_2, SpecVersion::V2_4, SpecVersion::V2_5] {
+            let out = verify(&regular_input(C2PA_RS_TEXT_PAD_0X10, "text/plain", version))
+                .unwrap_or_else(|error| panic!("{version:?}: {error}"));
+            assert_eq!(
+                out.validation_state,
+                ValidationState::Valid,
+                "{version:?}: {:?}",
+                out.results.failure
+            );
+            assert!(
+                out.results.has_success(ASSERTION_DATA_HASH_MATCH),
+                "{version:?}: {:?}",
+                out.results.success
+            );
+            assert!(out.results.has_success(CLAIM_SIGNATURE_VALIDATED));
+        }
     }
 
+    /// A one-byte change inside the c2pa-rs vector's hashed text still fails
+    /// the binding under every rule set.
     #[test]
-    fn locate_text_wrapper_never_absorbs_adjacent_foreign_run() {
-        // Exercise foreign selector runs adjacent to the wrapper. Arbitrary
-        // selectors and padding-look-alike selectors must remain outside the
-        // length-derived wrapper bound.
-        let text = padded_text_with_wrapper("hello world");
-        let baseline = locate_text_wrapper(&text).expect("wrapper found");
-        for run_bytes in [[0x01u8, 0x82, 0x33, 0xC4], [0x00u8, 0xFF, 0x00, 0xFF]] {
-            let run: String = run_bytes
-                .iter()
-                .map(|&b| text_standard::byte_to_vs(b))
-                .collect();
-            let doc = format!("{text}{run} une suite.");
+    fn tampered_c2pa_rs_text_fails_under_every_rule_set() {
+        let mut tampered = C2PA_RS_TEXT_PAD_0X10.to_vec();
+        assert_eq!(tampered[4], b'c', "the vector opens with \"The committee\"");
+        tampered[4] = b'C';
+        for version in [SpecVersion::V2_2, SpecVersion::V2_4, SpecVersion::V2_5] {
+            let out = verify(&regular_input(&tampered, "text/plain", version)).unwrap();
             assert_eq!(
-                locate_text_wrapper(&doc).expect("wrapper still found"),
-                baseline,
-                "adjacent foreign run {run_bytes:02x?} must not shift the measured span"
+                out.validation_state,
+                ValidationState::Invalid,
+                "{version:?}"
+            );
+            assert!(
+                out.results.has_failure(ASSERTION_DATA_HASH_MISMATCH),
+                "{version:?}: {:?}",
+                out.results.failure
             );
         }
-        // Prefix adjacency: a foreign run immediately BEFORE the wrapper's
-        // U+FEFF shifts the start but never leaks into the measured length.
-        let run: String = [0x11u8, 0x22, 0x33, 0x44]
-            .iter()
-            .map(|&b| text_standard::byte_to_vs(b))
-            .collect();
-        let carrier_len = "hello world".len();
-        let doc = format!("{}{}{}", &text[..carrier_len], run, &text[carrier_len..]);
-        let (start, len) = locate_text_wrapper(&doc).expect("wrapper found");
-        assert_eq!(start, carrier_len + run.len());
-        assert_eq!(len, baseline.1, "prefix run must not change the length");
     }
 
+    /// The policies whose text rules let the signed exclusion choose the
+    /// wrapper's end.
+    const TEXT_RULES_2_4: [SpecVersion; 2] = [SpecVersion::V2_2, SpecVersion::V2_4];
+
+    /// `"Lede."`, a wrapper around a 64-byte manifest followed by `padding`
+    /// selectors, then `run` selectors and `suffix`. Returns the text, the
+    /// wrapper start, the end of the padded wrapper, and the end of `run`.
+    fn text_with_wrapper(
+        padding: &[u8],
+        run: &[u8],
+        suffix: &str,
+    ) -> (String, usize, usize, usize) {
+        wrapped_text(&[0x42; 64], padding, run, suffix)
+    }
+
+    /// As [`text_with_wrapper`], around `manifest`.
+    fn wrapped_text(
+        manifest: &[u8],
+        padding: &[u8],
+        run: &[u8],
+        suffix: &str,
+    ) -> (String, usize, usize, usize) {
+        let mut text = String::from("Lede.");
+        let start = text.len();
+        text.push_str(&c2pa_text::encode_wrapper(manifest));
+        text.extend(padding.iter().map(|&b| text_standard::byte_to_vs(b)));
+        let wrapper_end = text.len();
+        text.extend(run.iter().map(|&b| text_standard::byte_to_vs(b)));
+        let run_end = text.len();
+        text.push_str(suffix);
+        (text, start, wrapper_end, run_end)
+    }
+
+    /// The A.8.5.2 padding that fills a 64-byte-manifest wrapper to the
+    /// padded-wrapper length.
+    fn full_padding() -> Vec<u8> {
+        full_padding_for(&[0x42; 64])
+    }
+
+    /// The A.8.5.2 padding that fills the wrapper around `manifest` to the
+    /// padded-wrapper length.
+    fn full_padding_for(manifest: &[u8]) -> Vec<u8> {
+        let unpadded = c2pa_text::encode_wrapper(manifest).len();
+        crate::c2pa_formats::v2_5_padding(
+            c2pa_text::worst_case_wrapper_byte_length(manifest.len()) - unpadded,
+        )
+    }
+
+    fn text_binding(
+        signed: &str,
+        checked: &[u8],
+        exclusions: &[(usize, usize)],
+        version: SpecVersion,
+    ) -> ValidationResults {
+        data_hash_binding_over_for_profile(
+            AssetFormat::TextUnstructured,
+            signed.as_bytes(),
+            checked,
+            exclusions,
+            EngineProfile::new(version, OperatingMode::Regular),
+        )
+    }
+
+    /// An unpadded wrapper followed directly by a selector run the signer
+    /// excluded separately verifies under the 2.2 and 2.4 rules, as in
+    /// 1.10.0: the first exclusion is the wrapper, the second is an
+    /// additional exclusion.
     #[test]
-    fn locate_text_wrapper_absent_or_truncated_is_none() {
-        assert!(locate_text_wrapper("plain text, no wrapper").is_none());
-        assert!(locate_text_wrapper("bom \u{feff} but no selectors").is_none());
-        // Truncation: the declared manifest length is not satisfiable, so the
-        // candidate is rejected (no partial wrapper measurement).
-        let text = padded_text_with_wrapper("txt");
-        let (start, len) = locate_text_wrapper(&text).expect("wrapper found");
-        let mut cut_at = start + len / 2;
-        while !text.is_char_boundary(cut_at) {
-            cut_at -= 1;
+    fn unpadded_wrapper_with_a_separately_excluded_run_verifies() {
+        let (text, start, wrapper_end, run_end) =
+            text_with_wrapper(&[], &[0x41, 0x9c, 0x10], " tail");
+        for version in TEXT_RULES_2_4 {
+            let results = text_binding(
+                &text,
+                text.as_bytes(),
+                &[
+                    (start, wrapper_end - start),
+                    (wrapper_end, run_end - wrapper_end),
+                ],
+                version,
+            );
+            assert!(
+                results.has_success(ASSERTION_DATA_HASH_MATCH),
+                "{version:?}: {results:?}"
+            );
+            assert!(
+                results.has_informational(ASSERTION_DATA_HASH_ADDITIONAL_EXCLUSIONS_PRESENT),
+                "{version:?}: {results:?}"
+            );
         }
-        assert!(locate_text_wrapper(&text[..cut_at]).is_none());
+    }
+
+    /// A selector run after an unpadded or partially padded wrapper that no
+    /// exclusion covers is hashed text: the binding matches as signed and a
+    /// changed run selector fails it.
+    #[test]
+    fn unexcluded_run_after_a_short_wrapper_is_hashed() {
+        for padding in [&[][..], &[0x00, 0x00][..]] {
+            let (text, start, wrapper_end, run_end) =
+                text_with_wrapper(padding, &[0x41, 0x9c], " Next.");
+            let signed = [(start, wrapper_end - start)];
+            let mut tampered = text.clone().into_bytes();
+            tampered[run_end - 1] ^= 0x01;
+            for version in TEXT_RULES_2_4 {
+                let intact = text_binding(&text, text.as_bytes(), &signed, version);
+                assert!(
+                    intact.has_success(ASSERTION_DATA_HASH_MATCH),
+                    "{version:?} {padding:02x?}: {intact:?}"
+                );
+                let after = text_binding(&text, &tampered, &signed, version);
+                assert!(
+                    after.has_failure(ASSERTION_DATA_HASH_MISMATCH),
+                    "{version:?} {padding:02x?}: {after:?}"
+                );
+            }
+        }
+    }
+
+    /// An exclusion that ends inside a selector, or past the padded-wrapper
+    /// length, matches no wrapper and is rejected.
+    #[test]
+    fn exclusion_ending_inside_a_selector_or_past_the_bound_is_rejected() {
+        let (text, start, wrapper_end, _) =
+            text_with_wrapper(&full_padding(), &[0x41, 0x9c], " tail");
+        assert_eq!(
+            wrapper_end - start,
+            c2pa_text::worst_case_wrapper_byte_length(64)
+        );
+        for exclusion in [
+            (start, wrapper_end - start - 1),
+            (start, wrapper_end - start + 4),
+            (start, wrapper_end - start + 8),
+        ] {
+            for version in TEXT_RULES_2_4 {
+                let results = text_binding(&text, text.as_bytes(), &[exclusion], version);
+                assert!(
+                    !results.has_success(ASSERTION_DATA_HASH_MATCH),
+                    "{version:?} {exclusion:?}: {results:?}"
+                );
+                assert!(
+                    results.has_failure(ASSERTION_DATA_HASH_MALFORMED)
+                        || results.has_failure(ASSERTION_DATA_HASH_MISMATCH),
+                    "{version:?} {exclusion:?}: {results:?}"
+                );
+            }
+        }
+    }
+
+    /// Selectors past the signed exclusion are hashed: hiding a change in
+    /// them breaks the binding.
+    #[test]
+    fn content_hidden_past_the_exclusion_breaks_the_hash() {
+        let (text, start, wrapper_end, run_end) = text_with_wrapper(
+            &full_padding(),
+            b"hidden claim the signer kept out of the hash",
+            " tail",
+        );
+        let signed = [(start, wrapper_end - start)];
+        let mut tampered = text.clone().into_bytes();
+        tampered[run_end - 1] ^= 0x01;
+        assert!(std::str::from_utf8(&tampered).is_ok());
+        for version in TEXT_RULES_2_4 {
+            let intact = text_binding(&text, text.as_bytes(), &signed, version);
+            assert!(
+                intact.has_success(ASSERTION_DATA_HASH_MATCH),
+                "{version:?}: {intact:?}"
+            );
+            let after = text_binding(&text, &tampered, &signed, version);
+            assert!(
+                after.has_failure(ASSERTION_DATA_HASH_MISMATCH),
+                "{version:?}: {after:?}"
+            );
+        }
+    }
+
+    /// Extraction reads the first wrapper under the 2.4 rules, so a sole
+    /// exclusion match on a later wrapper never stands in for the first
+    /// wrapper's carrier. An exclusion that widens over the first store and
+    /// visible text is rejected as in 1.10.0, and a match on the second
+    /// wrapper alone is not a binding for the first wrapper's store.
+    #[test]
+    fn a_match_on_a_later_wrapper_never_replaces_the_extracted_carrier() {
+        let first = c2pa_text::encode_wrapper(&[0x11; 64]);
+        let second = c2pa_text::encode_wrapper(&[0x22; 64]);
+        let text = format!("Lede.{first} visible claim {second} tail");
+        let first_start = "Lede.".len();
+        let second_start = text.find(second.as_str()).unwrap();
+        let widened_first = (first_start, second_start - 1 - first_start);
+        let exact_second = (second_start, second.len());
+        for version in TEXT_RULES_2_4 {
+            let widened = text_binding(
+                &text,
+                text.as_bytes(),
+                &[widened_first, exact_second],
+                version,
+            );
+            assert!(
+                widened.has_failure(ASSERTION_DATA_HASH_MISMATCH),
+                "{version:?}: {widened:?}"
+            );
+            assert!(!widened.has_success(ASSERTION_DATA_HASH_MATCH));
+
+            let second_only = text_binding(&text, text.as_bytes(), &[exact_second], version);
+            assert!(
+                second_only.has_failure(ASSERTION_DATA_HASH_MALFORMED),
+                "{version:?}: {second_only:?}"
+            );
+            assert!(!second_only.has_success(ASSERTION_DATA_HASH_MATCH));
+        }
+    }
+
+    /// Evaluate the binding signed over `signed` with `exclusions` against
+    /// `updated`, where update manifests have grown the store since signing.
+    fn updated_text_binding(
+        signed: &str,
+        updated: &[u8],
+        exclusions: &[(usize, usize)],
+        version: SpecVersion,
+    ) -> ValidationResults {
+        data_hash_binding_with_rendition(
+            AssetFormat::TextUnstructured,
+            signed.as_bytes(),
+            updated,
+            exclusions,
+            EngineProfile::new(version, OperatingMode::Regular),
+            update_manifest::StoreRendition::WithUpdates,
+        )
+    }
+
+    /// The store before and after update manifests grew it.
+    const SIGNED_STORE: [u8; 64] = [0x42; 64];
+    const UPDATED_STORE: [u8; 96] = [0x43; 96];
+
+    /// After update manifests, the 2.4 text rules resize the store exclusion
+    /// to the end 1.10.0 measured first: markers right after an unpadded
+    /// re-embedded wrapper stay hashed, so the binding matches as in 1.10.0
+    /// and a changed marker fails it.
+    #[test]
+    fn updated_text_keeps_hashed_adjacent_markers_hashed() {
+        let markers = [0x41, 0x9c, 0x10];
+        let (signed, start, end, _) = wrapped_text(&SIGNED_STORE, &[], &markers, " tail");
+        let (updated, _, _, run_end) = wrapped_text(&UPDATED_STORE, &[], &markers, " tail");
+        let exclusions = [(start, end - start)];
+        let mut tampered = updated.clone().into_bytes();
+        tampered[run_end - 1] ^= 0x01;
+        for version in TEXT_RULES_2_4 {
+            let intact = updated_text_binding(&signed, updated.as_bytes(), &exclusions, version);
+            assert!(
+                intact
+                    .success
+                    .iter()
+                    .any(|status| status.code == ASSERTION_DATA_HASH_MATCH
+                        && status.explanation == "asset hash valid"),
+                "{version:?}: {intact:?}"
+            );
+            let after = updated_text_binding(&signed, &tampered, &exclusions, version);
+            assert!(
+                after.has_failure(ASSERTION_DATA_HASH_MISMATCH),
+                "{version:?}: {after:?}"
+            );
+        }
+    }
+
+    /// Markers the signer excluded separately follow the resized store
+    /// exclusion; a change in the visible text still fails.
+    ///
+    /// Insertion attack: after an unpadded updated wrapper, a separately
+    /// excluded four-byte marker plus four inserted visible bytes. If a
+    /// resize absorbed the marker into the store exclusion, the marker's
+    /// shifted exclusion would land on the inserted bytes and hide them from
+    /// the hash. Neither plan may accept that, whether the wrapper is
+    /// unpadded (no exact padded target) or padded so that the marker ends
+    /// exactly at the padded-wrapper length.
+    #[test]
+    fn updated_text_shifts_separately_excluded_markers() {
+        let markers = [0x41, 0x9c, 0x10];
+        let (signed, start, end, run_end) = wrapped_text(&SIGNED_STORE, &[], &markers, " tail");
+        let (updated, _, _, _) = wrapped_text(&UPDATED_STORE, &[], &markers, " tail");
+        let exclusions = [(start, end - start), (end, run_end - end)];
+        let mut tampered = updated.clone().into_bytes();
+        let last = tampered.len() - 1;
+        tampered[last] = b'X';
+
+        let marker = [0x41];
+        let (signed_one, _, end_one, run_end_one) =
+            wrapped_text(&SIGNED_STORE, &[], &marker, " tail");
+        let one_marker = [(start, end_one - start), (end_one, run_end_one - end_one)];
+        let (unpadded_insert, ..) = wrapped_text(&UPDATED_STORE, &[], &marker, "ABCD tail");
+        let unpadded = c2pa_text::encode_wrapper(&UPDATED_STORE).len();
+        let gap = c2pa_text::worst_case_wrapper_byte_length(UPDATED_STORE.len()) - unpadded - 4;
+        let (padded_insert, _, _, padded_run_end) = wrapped_text(
+            &UPDATED_STORE,
+            &crate::c2pa_formats::v2_5_padding(gap),
+            &marker,
+            "ABCD tail",
+        );
+        assert_eq!(
+            padded_run_end - start,
+            c2pa_text::worst_case_wrapper_byte_length(UPDATED_STORE.len()),
+            "the marker ends exactly at the padded-wrapper length"
+        );
+
+        // A genuinely padded update with separately excluded markers after
+        // the padded wrapper verifies through the exact target.
+        let (signed_full, _, end_full, run_end_full) = wrapped_text(
+            &SIGNED_STORE,
+            &full_padding_for(&SIGNED_STORE),
+            &markers,
+            " tail",
+        );
+        let full_exclusions = [
+            (start, end_full - start),
+            (end_full, run_end_full - end_full),
+        ];
+        let (updated_full, ..) = wrapped_text(
+            &UPDATED_STORE,
+            &full_padding_for(&UPDATED_STORE),
+            &markers,
+            " tail",
+        );
+
+        for version in TEXT_RULES_2_4 {
+            let intact = updated_text_binding(&signed, updated.as_bytes(), &exclusions, version);
+            assert!(
+                intact.has_success(ASSERTION_DATA_HASH_MATCH),
+                "{version:?}: {intact:?}"
+            );
+            let after = updated_text_binding(&signed, &tampered, &exclusions, version);
+            assert!(
+                after.has_failure(ASSERTION_DATA_HASH_MISMATCH),
+                "{version:?}: {after:?}"
+            );
+            for (name, inserted) in [("unpadded", &unpadded_insert), ("padded", &padded_insert)] {
+                let attack =
+                    updated_text_binding(&signed_one, inserted.as_bytes(), &one_marker, version);
+                assert!(
+                    !attack.has_success(ASSERTION_DATA_HASH_MATCH),
+                    "{version:?} {name}: inserted text hidden by a shifted marker exclusion: {attack:?}"
+                );
+                assert!(!attack.failure.is_empty(), "{version:?} {name}");
+            }
+            let padded = updated_text_binding(
+                &signed_full,
+                updated_full.as_bytes(),
+                &full_exclusions,
+                version,
+            );
+            assert!(
+                padded
+                    .success
+                    .iter()
+                    .any(|status| status.code == ASSERTION_DATA_HASH_MATCH
+                        && status.explanation.contains("padded wrapper length")),
+                "{version:?}: {padded:?}"
+            );
+        }
+    }
+
+    /// A re-embedded wrapper padded with `0x00` then `0x10` to exactly the
+    /// padded-wrapper length fails the 1.10.0 end, which stops at the first
+    /// `0x10`, and matches through the padded target, which the success
+    /// explanation reports. A change in the visible text fails both.
+    #[test]
+    fn updated_text_with_0x10_padding_verifies_through_the_padded_target() {
+        let padding = full_padding_for(&UPDATED_STORE);
+        assert_eq!(padding[0], 0x00);
+        assert!(
+            padding.contains(&0x10),
+            "the padding must hold 0x10 selectors"
+        );
+        let (signed, start, end, _) = wrapped_text(
+            &SIGNED_STORE,
+            &full_padding_for(&SIGNED_STORE),
+            &[],
+            " tail",
+        );
+        let (updated, ..) = wrapped_text(&UPDATED_STORE, &padding, &[], " tail");
+        let exclusions = [(start, end - start)];
+        let mut tampered = updated.clone().into_bytes();
+        let last = tampered.len() - 1;
+        tampered[last] = b'X';
+        for version in TEXT_RULES_2_4 {
+            let intact = updated_text_binding(&signed, updated.as_bytes(), &exclusions, version);
+            assert!(
+                intact
+                    .success
+                    .iter()
+                    .any(|status| status.code == ASSERTION_DATA_HASH_MATCH
+                        && status.explanation.contains("padded wrapper length")),
+                "{version:?}: {intact:?}"
+            );
+            let after = updated_text_binding(&signed, &tampered, &exclusions, version);
+            assert!(
+                after.has_failure(ASSERTION_DATA_HASH_MISMATCH),
+                "{version:?}: {after:?}"
+            );
+            assert!(!after.has_success(ASSERTION_DATA_HASH_MATCH));
+
+            // An exclusion of visible text before the wrapper is not moved by
+            // the resize, so it never blocks the padded-target plan.
+            let with_prefix = [(0, 4), (start, end - start)];
+            let prefixed = updated_text_binding(&signed, updated.as_bytes(), &with_prefix, version);
+            assert!(
+                prefixed
+                    .success
+                    .iter()
+                    .any(|status| status.code == ASSERTION_DATA_HASH_MATCH
+                        && status.explanation.contains("padded wrapper length")),
+                "{version:?}: {prefixed:?}"
+            );
+            let after = updated_text_binding(&signed, &tampered, &with_prefix, version);
+            assert!(
+                after.has_failure(ASSERTION_DATA_HASH_MISMATCH),
+                "{version:?}: {after:?}"
+            );
+        }
+    }
+
+    /// 2.5 keeps its 1.10.0 rule: the whole selector run is the wrapper,
+    /// with no maximum, so a wrapper padded past the A.8.5.2 target and
+    /// signed with an exclusion over the whole run still verifies. The 2.4
+    /// rules do not take a range past the padded-wrapper length, as in
+    /// 1.10.0.
+    #[test]
+    fn v2_5_wrapper_padded_past_the_target_still_verifies() {
+        let (text, start, _, run_end) =
+            text_with_wrapper(&full_padding(), &[0x00, 0x10, 0x41], " tail");
+        let whole_run = [(start, run_end - start)];
+        let v2_5 = text_binding(&text, text.as_bytes(), &whole_run, SpecVersion::V2_5);
+        assert!(v2_5.has_success(ASSERTION_DATA_HASH_MATCH), "{v2_5:?}");
+        for version in TEXT_RULES_2_4 {
+            let results = text_binding(&text, text.as_bytes(), &whole_run, version);
+            assert!(
+                !results.has_success(ASSERTION_DATA_HASH_MATCH),
+                "{version:?}: {results:?}"
+            );
+        }
+    }
+
+    /// A minimal manifest store whose contents never reach validation: the
+    /// placement check runs before the store is read.
+    fn placement_probe_store() -> Vec<u8> {
+        build_manifest_store(&[build_manifest(
+            "urn:c2pa:test:placement-2-5",
+            &[],
+            &[0xa0],
+            &[0xd2, 0x84],
+        )])
+    }
+
+    /// C2PA 2.5 keeps TIFF placement a failure in the regular posture: the
+    /// store in a middle IFD of a three-IFD chain is refused.
+    #[test]
+    fn regular_2_5_still_rejects_a_tiff_store_in_a_middle_ifd() {
+        let store = placement_probe_store();
+        let ifd = |tag: u16, tag_type: u16, count: u32, value: u32, next: u32| {
+            let mut out = 1u16.to_le_bytes().to_vec();
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&tag_type.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+            out.extend_from_slice(&next.to_le_bytes());
+            out
+        };
+        let mut tiff = b"II".to_vec();
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend(ifd(0x0100, 3, 1, 1, 26));
+        tiff.extend(ifd(0xCD41, 7, store.len() as u32, 62, 44));
+        tiff.extend(ifd(0x0100, 3, 1, 1, 0));
+        assert_eq!(tiff.len(), 62);
+        tiff.extend_from_slice(&store);
+
+        let out = verify(&regular_input(&tiff, "image/tiff", SpecVersion::V2_5)).unwrap();
+        assert_eq!(out.validation_state, ValidationState::Invalid);
+        assert!(
+            out.results
+                .failure
+                .iter()
+                .any(|status| status.code == GENERAL_ERROR
+                    && status.explanation
+                        == "TIFF C2PA entry is in neither the first nor the last IFD"),
+            "{:?}",
+            out.results.failure
+        );
+        assert!(!out.results.has_informational(spec25::PNG_CABX_AFTER_IDAT));
+    }
+
+    /// C2PA 2.5 keeps BMFF placement a failure in the regular posture: a
+    /// manifest box after `mdat` with no `moov` beside it is refused.
+    #[test]
+    fn regular_2_5_still_rejects_a_misplaced_bmff_manifest_box() {
+        let mut base = raw_box(b"ftyp", b"isom\0\0\x02\0isommp41");
+        base.extend(raw_box(b"mdat", &[1, 2, 3, 4]));
+        let embedded =
+            crate::c2pa_formats::embed_manifest(AssetFormat::Bmff, &base, &placement_probe_store())
+                .expect("embed");
+        let carrier =
+            crate::c2pa_formats::compute_data_hash_exclusions(AssetFormat::Bmff, &embedded)
+                .expect("carrier")[0];
+        let manifest_box = embedded[carrier.start..carrier.start + carrier.length].to_vec();
+        let mut misplaced = embedded[..carrier.start].to_vec();
+        misplaced.extend_from_slice(&embedded[carrier.start + carrier.length..]);
+        misplaced.extend(manifest_box);
+
+        let out = verify(&regular_input(&misplaced, "video/mp4", SpecVersion::V2_5)).unwrap();
+        assert_eq!(out.validation_state, ValidationState::Invalid);
+        assert!(
+            out.results
+                .failure
+                .iter()
+                .any(|status| status.code == GENERAL_ERROR
+                    && status
+                        .explanation
+                        .starts_with("BMFF manifest carrier is not after ftyp")),
+            "{:?}",
+            out.results.failure
+        );
     }
 
     fn structural_manifest_for(generation: ClaimGeneration) -> ParsedManifest<'static> {
@@ -15721,8 +16293,12 @@ mod tests {
         let signed = padded_text_with_wrapper(carrier);
         let mut modified = signed.as_bytes().to_vec();
         modified.extend_from_slice(b" appended");
-        let (wrapper_start, wrapper_length) =
-            locate_text_wrapper(&signed).expect("embedded wrapper");
+        let wrapper = crate::c2pa_formats::compute_data_hash_exclusions(
+            AssetFormat::TextUnstructured,
+            signed.as_bytes(),
+        )
+        .expect("embedded wrapper")[0];
+        let (wrapper_start, wrapper_length) = (wrapper.start, wrapper.length);
         let primary = enc(&vmap(vec![
             ("alg", Value::Text("sha256".into())),
             ("hash", Value::Bytes(sha(carrier.as_bytes()))),
@@ -18462,6 +19038,27 @@ mod tests {
         exclusions: &[(usize, usize)],
         profile: EngineProfile,
     ) -> ValidationResults {
+        data_hash_binding_with_rendition(
+            format,
+            signed,
+            data,
+            exclusions,
+            profile,
+            update_manifest::StoreRendition::AsSigned,
+        )
+    }
+
+    /// As [`data_hash_binding_over_for_profile`], with the store rendition
+    /// the binding is evaluated under (update manifests resize the store
+    /// exclusion).
+    fn data_hash_binding_with_rendition(
+        format: AssetFormat,
+        signed: &[u8],
+        data: &[u8],
+        exclusions: &[(usize, usize)],
+        profile: EngineProfile,
+        rendition: update_manifest::StoreRendition,
+    ) -> ValidationResults {
         let declared = Value::Array(
             exclusions
                 .iter()
@@ -18501,7 +19098,7 @@ mod tests {
             data,
             format,
             &[],
-            update_manifest::StoreRendition::AsSigned,
+            rendition,
             &manifest.label,
             profile,
             &mut results,
