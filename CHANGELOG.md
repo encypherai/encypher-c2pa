@@ -2,6 +2,16 @@
 
 All notable changes to this project are recorded here.
 
+## Unreleased
+
+### Security
+
+- Update `curve25519-dalek` to 5.1.0 through `ed25519-dalek` 3.0.0 (RUSTSEC-2026-0620), `p521` to 0.14.1 (RUSTSEC-2026-0662), `serde_json` to 1.0.157 (RUSTSEC-2026-0649, -0650, -0659) and `url` to 2.5.9 (RUSTSEC-2026-0592). The crate's dependency requirements now exclude the affected releases of each, including `curve25519-dalek` 5.0.0. No public API change.
+
+### Changed
+
+- `url` 2.5.9 changes URL parsing in two places that reach this crate. A caret in a request path is now sent percent-encoded, so a manifest URL containing `^` reaches the server as `%5E`. A caller-supplied trust source whose `uri` has a backslash after the port of a non-special scheme (for example `custom://host:8080\list`) now fails with `invalid_trust_material`; before, it was accepted. Http and https request URLs are unaffected by the backslash change, because only those schemes are fetched. A caret in a trust source `uri` remains valid and the stored `uri` is unchanged.
+
 ## 1.10.0 - 2026-11-01
 
 ### Added

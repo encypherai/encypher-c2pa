@@ -119,8 +119,6 @@ fn verify_key_signature(
     use sha2::Digest as _;
     use signature::Verifier as _;
 
-    // RSA and Ed25519 errors are `signature` 2 types; ECDSA (`signature` 3 via
-    // ecdsa 0.17) is mapped in `verify_ecdsa`. All become the same failure.
     fn bad(error: impl std::fmt::Display) -> CryptoError {
         CryptoError::Verify(error.to_string())
     }
@@ -142,7 +140,7 @@ fn verify_key_signature(
             let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&x)
                 .map_err(|error| CryptoError::KeyParse(error.to_string()))?;
             let signature = ed25519_dalek::Signature::from_slice(signature).map_err(bad)?;
-            verifying_key.verify(data, &signature).map_err(bad)
+            ed25519_dalek::Verifier::verify(&verifying_key, data, &signature).map_err(bad)
         }
         CoseAlg::Ps256 | CoseAlg::Ps384 | CoseAlg::Ps512 => {
             if kty != 3 {

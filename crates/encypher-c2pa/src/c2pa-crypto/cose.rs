@@ -9,7 +9,6 @@
 
 use crate::c2pa_cbor::{decode, encode, Profile, Value};
 use der::{Decode, Encode};
-use spki::DecodePublicKey;
 
 use crate::c2pa_crypto::alg::CoseAlg;
 use crate::c2pa_crypto::error::CryptoError;
@@ -346,7 +345,7 @@ pub(crate) fn verify_signature(
 ) -> Result<(), CryptoError> {
     use signature::Verifier as _;
 
-    // ECDSA uses signature 3/SPKI 0.8; RSA and Ed25519 retain signature 2/SPKI 0.7.
+    // ECDSA and Ed25519 use signature 3; RSA retains signature 2/SPKI 0.7.
     fn bad(e: impl std::fmt::Display) -> CryptoError {
         CryptoError::Verify(e.to_string())
     }
@@ -382,10 +381,11 @@ pub(crate) fn verify_signature(
             verifying_key.verify(data, &signature).map_err(bad)
         }
         CoseAlg::EdDsa => {
+            use ed25519_dalek::pkcs8::DecodePublicKey as _;
             let verifying_key = ed25519_dalek::VerifyingKey::from_public_key_der(&spki)
                 .map_err(key_err("Ed25519"))?;
             let signature = ed25519_dalek::Signature::from_slice(signature).map_err(bad)?;
-            verifying_key.verify(data, &signature).map_err(bad)
+            ed25519_dalek::Verifier::verify(&verifying_key, data, &signature).map_err(bad)
         }
         CoseAlg::MlDsa44 | CoseAlg::MlDsa65 | CoseAlg::MlDsa87 => {
             let (key_alg, public_key) = ml_dsa_public_key_from_spki(&spki)?;

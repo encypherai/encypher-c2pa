@@ -129,6 +129,7 @@ mod addresses {
 
 struct Request {
     method: String,
+    target: String,
     content_type: Option<String>,
     user_agent: Option<String>,
     body: Vec<u8>,
@@ -180,7 +181,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     reader.read_line(&mut start).ok()?;
     let mut parts = start.split_whitespace();
     let method = parts.next()?.to_string();
-    parts.next()?;
+    let target = parts.next()?.to_string();
     let mut content_length = 0_usize;
     let mut content_type = None;
     let mut user_agent = None;
@@ -210,6 +211,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     }
     Some(Request {
         method,
+        target,
         content_type,
         user_agent,
         body,
@@ -298,6 +300,39 @@ mod fetcher {
             error.detail
         );
         assert_eq!(server.hits(), 0);
+    }
+
+    /// The `url` crate (used by `ureq`) percent-encodes a caret in a path, so
+    /// the server sees `%5E` where the manifest wrote `^`.
+    #[test]
+    fn a_caret_in_the_path_is_sent_percent_encoded() {
+        let (recorder, seen) = std::sync::mpsc::channel();
+        let server = TestServer::start(move |_, request| {
+            let _ = recorder.send(request.target.clone());
+            ok_response("application/c2pa", b"manifest")
+        });
+        let url = server.url("/a^b");
+        NativeFetcher::new(true)
+            .fetch(&manifest_request(&url))
+            .expect("the server answers");
+        let target = seen
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the server recorded the request");
+        assert_eq!(target, "/a%5Eb");
+    }
+
+    /// Only http and https are ever contacted, so a non-special scheme with a
+    /// backslash after the port is refused by the scheme gate before any URL
+    /// parser or socket is involved.
+    #[test]
+    fn a_non_special_scheme_with_a_backslash_after_the_port_is_never_contacted() {
+        let server = TestServer::start(|_, _| ok_response("application/c2pa", b"manifest"));
+        let url = format!("custom://{}\\path", server.address);
+        let error = NativeFetcher::new(true)
+            .fetch(&manifest_request(&url))
+            .expect_err("a non-http scheme is refused");
+        assert_eq!(server.hits(), 0);
+        assert!(!error.detail.is_empty());
     }
 
     /// An OCSP responder is reached over plain http by design, posts the DER

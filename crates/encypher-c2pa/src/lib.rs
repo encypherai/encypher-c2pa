@@ -2638,6 +2638,40 @@ mod tests {
     };
     use std::{io::Cursor, path::Path};
 
+    /// `url` 2.5.9 rejects a backslash after the port of a non-special scheme
+    /// and percent-encodes a caret in a path. A source URI is only validated
+    /// (the original string is kept), so the caret stays acceptable and the
+    /// backslash form is now an invalid trust source.
+    #[test]
+    fn trust_source_uri_validation_follows_url_2_5_9() {
+        use crate::c2pa_trust::AnchorPurpose;
+        use crate::c2pa_validate::signature_conformance_tests::Signer;
+
+        let signer = Signer::conformant();
+        let resolve = |uri: &str| {
+            let source = serde_json::from_value::<super::TrustListSource>(serde_json::json!({
+                "uri": uri, "type": "c2pa.trustList", "certificates_pem": signer.root_pem(),
+            }))
+            .unwrap();
+            super::resolve_trust(
+                None,
+                Some(&[source]),
+                None,
+                AnchorPurpose::ClaimSigning,
+                (None, None),
+            )
+        };
+        let accepted = resolve("https://example.com/list^v1").unwrap().unwrap();
+        assert_eq!(
+            accepted.get().anchors[0].source.as_ref().unwrap().uri,
+            "https://example.com/list^v1"
+        );
+        let Err(Error::InvalidTrust(message)) = resolve("custom://example.com:8080\\list") else {
+            panic!("a backslash after the port of a non-special scheme is refused");
+        };
+        assert_eq!(message, "trust source 0 has an invalid uri");
+    }
+
     #[test]
     fn windowed_claim_sources_override_pem_duplicates_and_intersect() {
         use crate::c2pa_crypto::extract_x5chain;

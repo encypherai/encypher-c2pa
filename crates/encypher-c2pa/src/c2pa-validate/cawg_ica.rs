@@ -927,7 +927,9 @@ impl IcaKey {
     fn verify(&self, algorithm: CoseAlg, data: &[u8], signature: &[u8]) -> bool {
         match (self, algorithm) {
             (Self::Ed25519(key), CoseAlg::EdDsa) => ed25519_dalek::Signature::from_slice(signature)
-                .is_ok_and(|signature| key.verify(data, &signature).is_ok()),
+                .is_ok_and(|signature| {
+                    ed25519_dalek::Verifier::verify(key, data, &signature).is_ok()
+                }),
             (Self::P256(key), CoseAlg::Es256) => verify_p256(key, algorithm, data, signature),
             (Self::P384(key), CoseAlg::Es384) => verify_p384(key, algorithm, data, signature),
             (Self::P521(key), CoseAlg::Es512) => verify_p521(key, algorithm, data, signature),
