@@ -2,6 +2,20 @@
 
 All notable changes to this project are recorded here.
 
+## 1.11.1 - 2026-12-26
+
+This release changes only release tooling. Verification behavior and the API are the same as in 1.11.0. The 1.11.0 release reached npm only, so PyPI and crates.io users get the 1.11.0 changes in 1.11.1.
+
+### Fixed
+
+- The release workflow builds the macOS wheels on `macos-15`. GitHub retired the `macos-14` runner image on 2026-11-02, so the 1.11.0 macOS wheel jobs were cancelled and PyPI, which needs every wheel, did not publish.
+- Release recovery expects the full set of seven wheels. Its first artifact check still required five, the count from before the musllinux wheels, while its final inventory check required seven, so no recovery could pass both.
+- Release recovery publishes the GitHub release only after PyPI shows the complete artifact set and npm recovery succeeded. It accepted a partial PyPI set, and it published the GitHub release before it checked the npm outcome.
+
+### Changed
+
+- Pull requests build the macOS wheels on the release runner image. The release runs CI before it publishes anything, so a retired macOS image now stops the release before any registry receives a package.
+
 ## 1.11.0 - 2026-12-26
 
 C2PA 2.4 stays the default policy. C2PA 2.2 and 2.5 stay selectable with `spec_version`, and strict mode with no selector stays the C2PA 2.4 Conformance Program posture. This release changes how the 2.4 text rules end a plain-text wrapper and how the regular 2.5 posture treats a PNG whose `caBX` chunk follows `IDAT`; both turn Invalid results into Valid ones, as listed below. Under the 2.4 text rules two constructions now fail that 1.10.0 accepted. Exclusions that start at two complete wrappers and end inside their padding are `manifest.text.multipleWrappers`, as 2.4 requires when more than one wrapper matches. An exclusion that matches only a wrapper other than the first, from which the manifest store is read, is `assertion.dataHash.malformed`, because the exclusions must identify the wrapper that carries the store. Nothing else that verified in 1.10.0 changes verdict. The release also updates four dependencies for security advisories (Security); the `url` update changes how two kinds of URL are parsed (Changed).
