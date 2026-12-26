@@ -56,12 +56,11 @@ impl TextMethod {
 ///
 /// - **Unstructured (A.8).** 2.4 names corrupted and duplicate wrappers with
 ///   `manifest.text.*` failure codes and selects among several wrappers by the
-///   data-hash exclusion. 2.5 ignores any candidate that does not fully decode,
-///   treats zero or several valid wrappers as no manifest located, and admits
-///   any trailing padding: a wrapper is valid when its decoded selector run is
-///   at least `manifestLength + 13` bytes, and the whole run (padding
-///   included) is the wrapper's byte range. The 2.4 reader consumes only
-///   `0x00`/`0xFF` padding up to the deterministic padded length.
+///   data-hash exclusion, whose end may fall anywhere in the wrapper's
+///   padding up to the padded-wrapper length. 2.5 ignores any candidate that
+///   does not fully decode, treats zero or several valid wrappers as no
+///   manifest located, and takes the whole selector run as the wrapper's
+///   range. See [`unstructured_wrappers`].
 /// - **Structured (A.9).** 2.4 reports `manifest.structuredText.*` failures.
 ///   2.5 treats a missing, unpaired, duplicated, empty, or unusable block as
 ///   no manifest located, trims only U+0020/U+0009/U+000A/U+000D, and requires
@@ -117,18 +116,48 @@ fn uri_shape_valid(reference: &str) -> bool {
 #[derive(Debug, Clone, Copy)]
 struct UnstructuredWrapper {
     start: usize,
-    length: usize,
     manifest_start: usize,
     manifest_length: usize,
+    /// The smallest end the wrapper's byte range may have.
+    min_end: usize,
+    /// The largest end the wrapper's byte range may have.
+    max_end: usize,
+    /// The end 1.10.0 measured under the 2.4 rules: the `0x00`/`0xFF`
+    /// selectors after the manifest, inside the padded-wrapper length. Used
+    /// only to resize the store exclusion after update manifests.
+    legacy_end: usize,
 }
 
-/// Every complete `C2PATextManifestWrapper` in `text`.
+impl UnstructuredWrapper {
+    /// The widest range the wrapper may occupy, used where no signed
+    /// exclusion says where it ends.
+    fn widest(&self) -> DataHashExclusion {
+        DataHashExclusion {
+            start: self.start,
+            length: self.max_end - self.start,
+        }
+    }
+}
+
+/// Every complete `C2PATextManifestWrapper` in `text`, with the range of ends
+/// its byte range may have.
 ///
 /// A candidate is a U+FEFF followed by a run of variation selectors whose
 /// decoded header carries the magic, version 1, and a declared manifest length
 /// the run can hold. Candidates that cannot be fully decoded are skipped
-/// under both rule sets; only the measured span differs (see
-/// [`TextLocatorRules`]).
+/// under both rule sets.
+///
+/// - 2.2 and 2.4 rules: the wrapper syntax has no padding field, and a data
+///   hash exclusion may hold the store "and any appropriate padding"
+///   (Validating a data hash). The wrapper therefore ends anywhere from the
+///   end of its header and manifest to the end of the selector run, but no
+///   later than the padded-wrapper length `3 + (13 + manifestLength) * 4 + 6`
+///   that deterministic generators write; padding selectors may carry any
+///   byte value. The locator does not choose the end: the signed exclusion
+///   does ([`unstructured_wrapper_matches`]).
+/// - 2.5 rules, Validating a text data hash: "trailing bytes are padding and
+///   shall be ignored", and "The byte range of a wrapper includes any
+///   trailing padding bytes". The whole selector run is the wrapper's range.
 fn unstructured_wrappers(text: &str, rules: TextLocatorRules) -> Vec<UnstructuredWrapper> {
     const HEADER_LEN: usize = 13;
     const MAGIC: &[u8; 8] = b"C2PATXT\0";
@@ -176,30 +205,40 @@ fn unstructured_wrappers(text: &str, rules: TextLocatorRules) -> Vec<Unstructure
             position += character.len_utf8();
         }
 
-        match rules {
+        let (min_end, max_end, legacy_end) = match rules {
             TextLocatorRules::V2_4 => {
                 let padded_bound = start
                     .checked_add(c2pa_text::worst_case_wrapper_byte_length(manifest_length))
                     .unwrap_or(usize::MAX);
+                // Every character in `position..run_end` is a selector.
+                let mut max_end = position;
+                let mut legacy_end = position;
                 for character in text[position..run_end].chars() {
-                    match crate::c2pa_formats::text_standard::vs_to_byte(character) {
-                        Some(0x00 | 0xff) if position + character.len_utf8() <= padded_bound => {
-                            position += character.len_utf8();
-                        }
-                        _ => break,
+                    let next = max_end + character.len_utf8();
+                    if next > padded_bound {
+                        break;
                     }
+                    if legacy_end == max_end
+                        && matches!(
+                            crate::c2pa_formats::text_standard::vs_to_byte(character),
+                            Some(0x00 | 0xff)
+                        )
+                    {
+                        legacy_end = next;
+                    }
+                    max_end = next;
                 }
+                (position, max_end, legacy_end)
             }
-            // 2.5 Validating a text data hash: "trailing bytes are padding and
-            // shall be ignored", and "The byte range of a wrapper includes any
-            // trailing padding bytes" - whatever their values.
-            TextLocatorRules::V2_5 => position = run_end,
-        }
+            TextLocatorRules::V2_5 => (run_end, run_end, run_end),
+        };
         wrappers.push(UnstructuredWrapper {
             start,
-            length: position - start,
             manifest_start,
             manifest_length,
+            min_end,
+            max_end,
+            legacy_end,
         });
         if search_from <= start {
             search_from = selectors_start;
@@ -224,18 +263,127 @@ fn selected_unstructured_wrapper(
     }
 }
 
-pub(crate) fn unstructured_wrapper_spans(
+/// The signed exclusions that match unstructured-text wrappers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WrapperMatches {
+    /// The matching exclusions, at most one per wrapper, in text order.
+    pub(crate) matched: Vec<DataHashExclusion>,
+    /// Whether one of them matches the wrapper the reader extracts the
+    /// manifest store from (the first wrapper under 2.4, the only one under
+    /// 2.5).
+    pub(crate) covers_selected: bool,
+}
+
+/// The signed `exclusions` that match a wrapper, at most one per wrapper.
+///
+/// An exclusion matches when it starts at the wrapper's U+FEFF and ends on a
+/// character boundary inside the wrapper's range of ends (see
+/// [`unstructured_wrappers`]). Under the 2.5 rules that range is the single
+/// end of the selector run, so the match is exact. Selectors outside the
+/// matched exclusion are hashed text unless another exclusion covers them.
+pub(crate) fn unstructured_wrapper_matches(
     data: &[u8],
     rules: TextLocatorRules,
-) -> Result<Vec<DataHashExclusion>, FormatError> {
+    exclusions: &[(usize, usize)],
+) -> Result<WrapperMatches, FormatError> {
     let text = std::str::from_utf8(data).map_err(|_| TextMethod::Unstructured.invalid_utf8())?;
-    Ok(unstructured_wrappers(text, rules)
-        .into_iter()
-        .map(|wrapper| DataHashExclusion {
-            start: wrapper.start,
-            length: wrapper.length,
+    let wrappers = unstructured_wrappers(text, rules);
+    let selected = match rules {
+        TextLocatorRules::V2_4 => wrappers.first(),
+        TextLocatorRules::V2_5 => match wrappers.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        },
+    }
+    .map(|wrapper| wrapper.start);
+    let mut covers_selected = false;
+    let matched = wrappers
+        .iter()
+        .filter_map(|wrapper| {
+            let found = exclusions.iter().find(|(start, length)| {
+                *start == wrapper.start
+                    && start.checked_add(*length).is_some_and(|end| {
+                        (wrapper.min_end..=wrapper.max_end).contains(&end)
+                            && text.is_char_boundary(end)
+                    })
+            })?;
+            covers_selected |= selected == Some(wrapper.start);
+            Some(DataHashExclusion {
+                start: found.0,
+                length: found.1,
+            })
         })
-        .collect())
+        .collect();
+    Ok(WrapperMatches {
+        matched,
+        covers_selected,
+    })
+}
+
+/// The store spans a signed wrapper exclusion may be resized to after update
+/// manifests grew the store, under the 2.4 rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UpdateStoreSpans {
+    /// The end 1.10.0 measured: the `0x00`/`0xFF` padding after the
+    /// manifest. Tried first.
+    pub(crate) legacy: DataHashExclusion,
+    /// The wrapper padded to exactly `3 + (13 + manifestLength) * 4 + 6`
+    /// bytes, when the selector run reaches that length and it differs from
+    /// `legacy`. Tried only when `legacy` fails.
+    pub(crate) padded_target: Option<DataHashExclusion>,
+}
+
+/// The store spans of the selected wrapper for resizing a signed exclusion
+/// after update manifests, under the 2.4 rules. No end other than these two
+/// is ever tried. `None` when the text carries no wrapper.
+pub(crate) fn unstructured_update_store_spans(
+    data: &[u8],
+) -> Result<Option<UpdateStoreSpans>, FormatError> {
+    let text = std::str::from_utf8(data).map_err(|_| TextMethod::Unstructured.invalid_utf8())?;
+    let Some(wrapper) = selected_unstructured_wrapper(text, TextLocatorRules::V2_4) else {
+        return Ok(None);
+    };
+    let legacy = DataHashExclusion {
+        start: wrapper.start,
+        length: wrapper.legacy_end - wrapper.start,
+    };
+    let target = c2pa_text::worst_case_wrapper_byte_length(wrapper.manifest_length);
+    // `max_end` never passes the padded length; it reaches it only when the
+    // selector run does and the length falls on a selector boundary.
+    let padded_target = (wrapper.max_end - wrapper.start == target && legacy.length != target)
+        .then_some(DataHashExclusion {
+            start: wrapper.start,
+            length: target,
+        });
+    Ok(Some(UpdateStoreSpans {
+        legacy,
+        padded_target,
+    }))
+}
+
+/// Whether `data[start..start + length]` is a nonempty run of whole
+/// variation selectors.
+pub(crate) fn is_selector_run(data: &[u8], start: usize, length: usize) -> bool {
+    start
+        .checked_add(length)
+        .and_then(|end| data.get(start..end))
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .is_some_and(|run| {
+            !run.is_empty()
+                && run.chars().all(|character| {
+                    crate::c2pa_formats::text_standard::vs_to_byte(character).is_some()
+                })
+        })
+}
+
+/// The padding of `gap` UTF-8 bytes the C2PA 2.5 generator procedure
+/// (A.8.5.2) writes: `(gap - 4 * (gap mod 3)) / 3` bytes of `0x00`, then
+/// `gap mod 3` bytes of `0x10`.
+#[cfg(test)]
+pub(crate) fn v2_5_padding(gap: usize) -> Vec<u8> {
+    let mut padding = vec![0x00; (gap - 4 * (gap % 3)) / 3];
+    padding.extend(std::iter::repeat_n(0x10, gap % 3));
+    padding
 }
 
 /// The whitespace 2.5 trims from a structured-text manifest reference.
@@ -908,8 +1056,9 @@ use crate::c2pa_formats::DataHashExclusion;
 /// carries an embedded manifest, per method. Returns an empty vec when no
 /// manifest is present.
 ///
-/// - A.8 unstructured: the variation-selector wrapper span
-///   ([`c2pa_text::ExtractionResult`] `offset`/`length`).
+/// - A.8 unstructured: the selected wrapper's widest range (see
+///   [`unstructured_wrappers`]); a signed exclusion may end earlier inside
+///   its padding under the 2.4 rules.
 /// - A.9 structured: the armour block span, located by its delimiters.
 /// - A.7 HTML: the `<script type="application/c2pa">…</script>` element span.
 pub(crate) fn exclusions(
@@ -920,7 +1069,8 @@ pub(crate) fn exclusions(
     let text = std::str::from_utf8(data).map_err(|_| method.invalid_utf8())?;
     let range = match (method, rules) {
         (TextMethod::Unstructured, _) => selected_unstructured_wrapper(text, rules)
-            .map(|wrapper| (wrapper.start, wrapper.length)),
+            .map(|wrapper| wrapper.widest())
+            .map(|span| (span.start, span.length)),
         (TextMethod::Structured, TextLocatorRules::V2_4) => structured_block_span(text),
         (TextMethod::Structured, TextLocatorRules::V2_5) => {
             structured_block_v2_5(text).map(|block| block.span)
@@ -1192,52 +1342,101 @@ mod tests {
         padded
     }
 
+    /// Every exclusion `(start, length)` among `candidates` that matches a
+    /// wrapper in `text` under `rules`.
+    fn matching(
+        text: &str,
+        rules: TextLocatorRules,
+        candidates: &[(usize, usize)],
+    ) -> Vec<(usize, usize)> {
+        candidates
+            .iter()
+            .filter(|candidate| {
+                unstructured_wrapper_matches(text.as_bytes(), rules, &[**candidate])
+                    .unwrap()
+                    .matched
+                    .len()
+                    == 1
+            })
+            .copied()
+            .collect()
+    }
+
+    /// Under the 2.4 rules the signed exclusion decides where the wrapper
+    /// ends: anywhere from the end of the manifest through the padding, on a
+    /// selector boundary, whatever the padding byte values, and never past
+    /// the padded-wrapper length.
     #[test]
-    fn unstructured_padding_span_differs_by_revision() {
+    fn unstructured_2_4_wrapper_ends_where_the_signed_exclusion_ends() {
         let store = fake_store();
         let wrapper = c2pa_text::encode_wrapper(&store);
-        // The 2.5 generator procedure pads with 0x00 then 0x10 bytes; the 2.4
-        // reader consumes only 0x00/0xFF padding, so it stops at the first 0x10.
-        let text = format!("post{}", with_padding(&wrapper, &[0x00, 0x00, 0x10, 0x10]));
-        let v24 = unstructured_wrapper_spans(text.as_bytes(), TextLocatorRules::V2_4).unwrap();
-        let v25 = unstructured_wrapper_spans(text.as_bytes(), TextLocatorRules::V2_5).unwrap();
-        assert_eq!(v24.len(), 1);
-        assert_eq!(v25.len(), 1);
-        assert_eq!(v24[0].start, 4);
-        assert_eq!(v25[0].start, 4);
+        let target = c2pa_text::worst_case_wrapper_byte_length(store.len());
+        let padding = v2_5_padding(target - wrapper.len());
+        assert_eq!(padding[0], 0x00, "the padding opens with a 3-byte selector");
+        let full = with_padding(&wrapper, &padding);
+        assert_eq!(full.len(), target, "A.8.5.2 pads to the bound exactly");
+        let text = format!("post{}{} tail", full, with_padding("", &[0x10, 0x41]));
+        let unpadded = wrapper.len();
+        let candidates = [
+            (4, unpadded),
+            (4, unpadded + 3),
+            (4, target),
+            (4, unpadded + 1),
+            (4, target - 1),
+            (4, target + 4),
+            (4, unpadded - 3),
+            (3, target + 1),
+        ];
         assert_eq!(
-            v25[0].length,
-            text.len() - 4,
-            "2.5 wrapper range includes every trailing padding selector"
+            matching(&text, TextLocatorRules::V2_4, &candidates),
+            vec![(4, unpadded), (4, unpadded + 3), (4, target)],
+            "ends on a selector boundary between the manifest and the bound"
         );
+        // 2.5: the wrapper is the whole selector run, nothing shorter.
+        let run = target + 8;
         assert_eq!(
-            v25[0].length - v24[0].length,
-            2 * '\u{E0100}'.len_utf8(),
-            "2.4 stops before the 0x10 padding"
+            matching(&text, TextLocatorRules::V2_5, &[(4, target), (4, run)]),
+            vec![(4, run)]
         );
-        // Both revisions decode the same store: padding never enters it.
         for rules in [TextLocatorRules::V2_4, TextLocatorRules::V2_5] {
             assert_eq!(
                 extract(TextMethod::Unstructured, text.as_bytes(), rules).unwrap(),
-                Some(store.clone())
+                Some(store.clone()),
+                "padding never enters the decoded store: {rules:?}"
             );
         }
-        // Existing 0xFF padding stays admitted under 2.5.
-        let legacy = format!("post{}", with_padding(&wrapper, &[0xff, 0xff, 0xff]));
+        // Without a signed exclusion the 2.4 carrier is the widest range.
         assert_eq!(
-            extract(
+            exclusions(
                 TextMethod::Unstructured,
-                legacy.as_bytes(),
-                TextLocatorRules::V2_5
+                text.as_bytes(),
+                TextLocatorRules::V2_4
             )
             .unwrap(),
-            Some(store.clone())
+            vec![DataHashExclusion {
+                start: 4,
+                length: target,
+            }]
         );
-        let legacy_v25 =
-            unstructured_wrapper_spans(legacy.as_bytes(), TextLocatorRules::V2_5).unwrap();
-        let legacy_v24 =
-            unstructured_wrapper_spans(legacy.as_bytes(), TextLocatorRules::V2_4).unwrap();
-        assert_eq!(legacy_v25, legacy_v24);
+    }
+
+    /// A partially padded wrapper followed by a marker run: any end from the
+    /// manifest to the end of the run (inside the bound) is a wrapper end, so
+    /// the exclusion the signer wrote is the one that matches.
+    #[test]
+    fn unstructured_2_4_partial_padding_matches_its_own_exclusion() {
+        let store = fake_store();
+        let wrapper = c2pa_text::encode_wrapper(&store);
+        let padded = with_padding(&wrapper, &[0x00, 0x00]);
+        let text = format!("post{}{}", padded, with_padding("", &[0x41, 0x9c]));
+        assert_eq!(
+            matching(
+                &text,
+                TextLocatorRules::V2_4,
+                &[(4, padded.len()), (4, wrapper.len()), (4, text.len() - 4)]
+            ),
+            vec![(4, padded.len()), (4, wrapper.len()), (4, text.len() - 4)]
+        );
     }
 
     #[test]

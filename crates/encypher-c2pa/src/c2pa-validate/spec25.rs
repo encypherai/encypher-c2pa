@@ -65,6 +65,15 @@ pub(super) const LINKED_RESOURCE_FORMAT_MISMATCH: &str =
 pub(super) const LINKED_RESOURCE_HASH_MISMATCH: &str =
     "assertion.linkedResourceIntegrity.hashMismatch";
 
+/// Informational extension: the PNG's only `caBX` chunk follows the `IDAT`
+/// chunks. Several `caBX` chunks remain a `general.error` failure.
+/// 2.5 turned 2.4's "recommended to precede" into "shall precede" in the
+/// generator clause for PNG only; no validator step or failure code names it.
+/// The regular 2.5 posture reports it here and leaves the verdict alone, so
+/// a PNG written by a 2.4 generator keeps its result; strict 2.5 keeps it a
+/// `general.error` failure.
+pub(super) const PNG_CABX_AFTER_IDAT: &str = "com.encypher.manifest.png.caBXAfterIDAT";
+
 /// Whether the caller selected the 2.5 validation policy.
 pub(super) fn applies(profile: EngineProfile) -> bool {
     profile.version == SpecVersion::V2_5

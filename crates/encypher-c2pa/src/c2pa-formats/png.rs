@@ -70,20 +70,48 @@ fn walk_chunks(data: &[u8], mut f: impl FnMut(&Chunk)) -> Result<(), FormatError
     Ok(())
 }
 
+/// The explanation for a PNG `caBX` chunk placed after `IDAT`.
+pub(crate) const CABX_AFTER_IDAT: &str = "PNG caBX chunk does not precede the IDAT chunks";
+
+/// Where a PNG's `caBX` chunks sit relative to its image data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LateCabx {
+    /// No `caBX` chunk follows an `IDAT` chunk.
+    None,
+    /// The PNG's only `caBX` chunk follows an `IDAT` chunk.
+    Sole,
+    /// A `caBX` chunk follows an `IDAT` chunk and the PNG has several.
+    Multiple,
+    /// A `caBX` chunk sits between `IDAT` chunks, breaking the consecutive
+    /// image-data sequence PNG requires.
+    Interleaved,
+}
+
 /// C2PA 2.5 Embedding manifests into PNG: "The `'caBX'` chunk shall precede
-/// the `'IDAT'` chunks." (2.4 only recommended it.) A `caBX` chunk after the
-/// first `IDAT` is a placement defect.
-pub(crate) fn placement_error_v2_5(data: &[u8]) -> Result<Option<&'static str>, FormatError> {
+/// the `'IDAT'` chunks." (2.4 only recommended it.) One chunk walk tells a
+/// conforming PNG from one whose only store follows all of its `IDAT`
+/// chunks, from one with several stores, one of them late, and from one
+/// whose store splits the image data.
+pub(crate) fn late_cabx(data: &[u8]) -> Result<LateCabx, FormatError> {
     let mut seen_idat = false;
-    let mut late_cabx = false;
+    let mut cabx_count = 0usize;
+    let mut late = false;
+    let mut idat_after_cabx = false;
     walk_chunks(data, |chunk| {
         if &chunk.type_code == b"IDAT" {
             seen_idat = true;
-        } else if &chunk.type_code == TYPE_CABX && seen_idat {
-            late_cabx = true;
+            idat_after_cabx |= cabx_count > 0;
+        } else if &chunk.type_code == TYPE_CABX {
+            cabx_count += 1;
+            late |= seen_idat;
         }
     })?;
-    Ok(late_cabx.then_some("PNG caBX chunk does not precede the IDAT chunks"))
+    Ok(match (late, idat_after_cabx, cabx_count) {
+        (false, ..) => LateCabx::None,
+        (true, true, _) => LateCabx::Interleaved,
+        (true, false, 1) => LateCabx::Sole,
+        (true, false, _) => LateCabx::Multiple,
+    })
 }
 
 /// Segment the whole PNG into named spans for `c2pa.hash.boxes` (spec 18.4
@@ -352,7 +380,20 @@ mod tests {
     fn v2_5_requires_cabx_before_idat() {
         // The 2.4-era writer here places caBX before IEND, after IDAT.
         let late = embed(&tiny_png(), &dummy_manifest_store()).unwrap();
-        assert!(placement_error_v2_5(&late).unwrap().is_some());
+        assert_eq!(late_cabx(&late).unwrap(), LateCabx::Sole);
+        // A second store behind the first is never the sole-store case.
+        let cabx = build_cabx_chunk(&dummy_manifest_store());
+        let iend = late.len() - 12;
+        let mut doubled = late[..iend].to_vec();
+        doubled.extend_from_slice(&cabx);
+        doubled.extend_from_slice(&late[iend..]);
+        assert_eq!(late_cabx(&doubled).unwrap(), LateCabx::Multiple);
+        // The store between two IDAT chunks splits the image data.
+        let idat = build_chunk(b"IDAT", &[0x78, 0x9C, 0x63, 0x00, 0x00]);
+        let mut interleaved = late[..iend].to_vec();
+        interleaved.extend_from_slice(&idat);
+        interleaved.extend_from_slice(&late[iend..]);
+        assert_eq!(late_cabx(&interleaved).unwrap(), LateCabx::Interleaved);
 
         let mut early = Vec::from(SIGNATURE);
         early.extend_from_slice(&build_chunk(
@@ -365,7 +406,7 @@ mod tests {
             &[0x78, 0x9C, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01],
         ));
         early.extend_from_slice(&build_chunk(b"IEND", &[]));
-        assert_eq!(placement_error_v2_5(&early).unwrap(), None);
-        assert_eq!(placement_error_v2_5(&tiny_png()).unwrap(), None);
+        assert_eq!(late_cabx(&early).unwrap(), LateCabx::None);
+        assert_eq!(late_cabx(&tiny_png()).unwrap(), LateCabx::None);
     }
 }

@@ -29,7 +29,7 @@ The SDK verifies manifests under caller-selected [C2PA 2.2](https://spec.c2pa.or
 ### Command line
 
 ```bash
-cargo install encypher-c2pa-cli --version 1.10.0
+cargo install encypher-c2pa-cli --version 1.11.0
 encypher-c2pa verify photo.jpg
 encypher-c2pa verify photo.jpg --json
 encypher-c2pa formats
@@ -41,7 +41,7 @@ The MIME type comes from the file extension; pass `--mime` for a file whose name
 
 ```toml
 [dependencies]
-encypher-c2pa = "1.10.0"
+encypher-c2pa = "1.11.0"
 ```
 
 ```rust
@@ -152,6 +152,8 @@ The report schema is `1.0` and stable. See [Report schema](https://github.com/en
 - CAWG identity assertions signed with X.509 certificates or identity claims aggregation credentials, with `did:jwk` resolution and `did:web` documents you pin or, with online checks allowed, fetch. X.509 identity signatures report the registered CAWG Identity 1.3 `cawg.x509.*` codes. CAWG results apply to the identity assertion only; they never change the C2PA integrity verdict.
 
 `encypher-c2pa formats` prints the default 2.4 inventory; `encypher-c2pa formats --spec 2.5` prints the 2.5 inventory. [Format coverage](https://github.com/encypherai/encypher-c2pa/blob/main/docs/FORMATS.md) provides the policy support matrix, carrier and binding rules, detached-only formats, and limitations. Text support includes the 2.4 plain-text wrapper, structured-text comment block, and HTML script element, plus 2.5 append-only text and JSON Lines checkpoints.
+
+Under the default 2.4 policy, the plain-text wrapper ends where the signer's data-hash exclusion ends: anywhere in its padding, whatever the padding byte values, up to the padded wrapper length of `3 + (13 + manifest length) * 4 + 6` bytes. Text padded as C2PA 2.5 prescribes, with `0x00` and `0x10` bytes, therefore verifies under the default policy as well as under 2.5, where the wrapper is the whole selector run, as 2.5 specifies. Invisible characters outside the wrapper's exclusion are hashed with the text unless another exclusion covers them.
 
 ### Video streams
 
@@ -349,9 +351,11 @@ By default the verifier applies the C2PA 2.4 validation rules. A few rules that 
 
 Set `strict_conformance` (`--strict-conformance`) to apply strict validation. With the 2.2 or 2.4 policy, strict mode selects that revision's published C2PA Conformance Program posture. It turns additional program requirements into failures, such as a trusted timestamp and usable revocation information, and requires CAWG Identity 1.3 deterministic encoding of identity signatures. It also adds the report's Content Credentials JSON (`content_credentials`), the form conformance rubrics evaluate.
 
-Set `spec_version` (`--spec`) to `"2.2"`, `"2.4"`, or `"2.5"` to select the validation policy. The default, and `"2.4"`, keep the 2.4 rules and produce identical reports. The 2.2 option applies the older policy. The 2.5 option targets the published C2PA 2.5 standard (specs-core tag `2.5`, commit `d538a73795b64f2c9d0c1a332b7ae38728070413`). Under 2.5, `strict_conformance` enables strict core-spec diagnostics; it does not claim a C2PA Conformance Program scope or certification. Any other value fails with `unsupported_spec_version` before the asset is read. Reports name the selected policy in `profile` (`c2pa-2.2`, `c2pa-2.4`, or `c2pa-2.5`). The policy is chosen by the caller, never by what a manifest declares. See [docs/FORMATS.md](docs/FORMATS.md) for the format-level differences.
+Set `spec_version` (`--spec`) to `"2.2"`, `"2.4"`, or `"2.5"` to select the validation policy. C2PA 2.4 is the default: the default and `"2.4"` keep the 2.4 rules and produce identical reports. The 2.2 option applies the older policy. The 2.5 option targets the published C2PA 2.5 standard (specs-core tag `2.5`, commit `d538a73795b64f2c9d0c1a332b7ae38728070413`). It applies the 2.5 text-carrier locating rules, the action and assertion-metadata time checks, `relatedAssertions`, linked-resource integrity, `claim.actions.missing`, `manifest.inaccessible.malformed`, the 2.5 BMFF hash and placement rules, the TIFF first-or-last IFD rule, ZIP64 and the 2.5 ZIP collection rules, the ESP claim-signature algorithms, and the carriers 2.5 adds (append-only text and JSON Lines with `c2pa.hash.segment`, WARC, MIDI, TTML, ONNX, SafeTensors, Parquet, BlockFact and WebVTT). Generic XML-comment embedding stays unsupported under 2.5 because its armor contains `--`, which XML forbids inside comments. Under 2.5, `strict_conformance` enables strict core-spec diagnostics; it does not claim a C2PA Conformance Program scope or certification. Any other value fails with `unsupported_spec_version` before the asset is read. Reports name the selected policy in `profile` (`c2pa-2.2`, `c2pa-2.4`, or `c2pa-2.5`). The policy is chosen by the caller, never by what a manifest declares. See [docs/FORMATS.md](docs/FORMATS.md) for the format-level differences.
 
 Where the two postures differ, the default report says so with an informational status. For example, an identity signature over the CAWG 1.1 field order, which c2pa-rs still writes, verifies by default with `com.encypher.cawg.legacyProfile`. To refuse that encoding without taking on the rest of strict mode, set `cawg_strict_encoding` (`--cawg-strict-encoding`).
+
+A second example: C2PA 2.5 tells claim generators to put the PNG `caBX` chunk before the image data (`IDAT`), where 2.4 only recommended it, and names no validation step for it. Under the 2.5 policy a PNG whose only `caBX` chunk follows `IDAT`, as Encypher's 2.4 writer produces, keeps its verdict and carries the informational `com.encypher.manifest.png.caBXAfterIDAT`. Strict 2.5 refuses it with `general.error`. The 2.2 and 2.4 policies accept either position.
 
 ## Ingredient graphs and external resources
 
@@ -398,7 +402,9 @@ The SDK does not detect Encypher's proprietary sentence-level or durable markers
 
 ## Standards status
 
-The verifier shares no code with other C2PA implementations. Interoperability is tested offline against pinned vectors: core media from `contentauth/c2pa-rs`, the CAWG identity corpus, and generated conformance vectors. Expected results come from the status-code definitions for the selected C2PA policy, not from another implementation's output.
+Encypher's [`c2pa-text`](https://github.com/encypherai/c2pa-text) is the reference implementation of C2PA unstructured text embedding (Annex A.8, "Embedding Manifests into Unstructured Text", in C2PA 2.4 and 2.5). This verifier uses the published `c2pa-text` crate for its structured-text and HTML readers, the 2.4 corrupted-wrapper check and the padded wrapper length, and its tests encode wrappers with it. The verifier measures the plain-text wrapper itself, against the signed exclusion.
+
+Apart from `c2pa-text`, the verifier shares no code with other C2PA implementations. Interoperability is tested offline against pinned vectors: core media and text from `contentauth/c2pa-rs`, the CAWG identity corpus, and generated conformance vectors. Expected results come from the status-code definitions for the selected C2PA policy, not from another implementation's output.
 
 The C2PA 2.2, 2.4, and 2.5 labels and the CAWG Identity 1.3 label describe what the verifier targets. They are not a conformance certification. C2PA and Content Credentials are marks of their respective owners.
 
