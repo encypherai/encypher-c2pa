@@ -154,6 +154,26 @@ jobs:
           PY
           '
 
+  python-macos:
+    name: Python macOS wheels
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Built on the runner label and with the arguments the release uses.
+      # release.yml runs this workflow as its `verify` gate, so a retired
+      # macOS image fails here, before any registry publishes, instead of
+      # leaving a release published to npm and missing from PyPI.
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          command: build
+          target: aarch64
+          args: --release --manifest-path bindings/python/Cargo.toml --out dist
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          command: build
+          target: x86_64
+          args: --release --manifest-path bindings/python/Cargo.toml --out dist
+
   wasm:
     name: Browser WASM
     runs-on: ubuntu-latest
