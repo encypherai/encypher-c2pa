@@ -62,4 +62,4 @@ The core caps pathological data-hash exclusion lists before parsing or hashing t
 
 ## Release graph
 
-The workflow publishes `encypher-c2pa`, waits for its immutable crates.io version, then publishes the exact-pinned `encypher-c2pa-cli`. Separate jobs build Python wheels and an sdist for PyPI and browser WASM for npm. A GitHub Release is created only after all three registries succeed. C and Go remain source bindings in this repository; v1 does not publish separate C/Go archives or standalone CLI binaries.
+The workflow publishes `encypher-c2pa`, waits for its immutable crates.io version, then publishes the exact-pinned `encypher-c2pa-cli`. Separate jobs build Python wheels and an sdist for PyPI and browser WASM for npm. A GitHub Release is created only after all three registries succeed. All three registries use trusted publishing: each publish job proves the workflow's identity through OpenID Connect and receives a short-lived credential, and the repository stores no registry token. C and Go remain source bindings in this repository; v1 does not publish separate C/Go archives or standalone CLI binaries.
