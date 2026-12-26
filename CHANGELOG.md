@@ -6,7 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Changed
 
-- The release workflow publishes to crates.io through trusted publishing. The workflow proves its identity to crates.io and receives a token that expires after 30 minutes, so the repository stores no registry token for crates.io, PyPI or npm. The stored `CARGO_REGISTRY_TOKEN` secret is no longer read. Verification behavior and the API are unchanged.
+- The release workflow publishes to crates.io through trusted publishing. The workflow proves its identity to crates.io and receives a token that expires after 30 minutes, so a release requires no stored registry token for crates.io, PyPI or npm. The `CARGO_REGISTRY_TOKEN` secret is no longer read. Verification behavior and the API are unchanged.
 
 ## 1.11.1 - 2026-12-26
 
