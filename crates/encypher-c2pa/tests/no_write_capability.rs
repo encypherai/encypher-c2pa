@@ -221,8 +221,16 @@ const HEADROOM: &[u32] = &[
 ];
 
 /// The terminal-attribute query behind `isatty`, which the Rust runtime makes
-/// on startup. The only `ioctl` request permitted.
+/// on startup. With `TCGETS2` the only `ioctl` requests permitted.
 const TCGETS: u32 = 0x5401;
+
+/// The same read-only terminal query through `struct termios2`
+/// (`_IOR('T', 0x2a, struct termios2)`). Newer glibc, such as the one on the
+/// ubuntu-26.04 runner image, issues it from `isatty`, which `std`'s
+/// `IsTerminal` calls on the consent paths. It copies terminal attributes out
+/// to the caller and changes nothing; the setting counterparts (`TCSETS*`)
+/// stay denied.
+const TCGETS2: u32 = 0x802c_542a;
 
 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 
@@ -239,7 +247,7 @@ enum Gate {
     /// `openat`/`open`: the flags argument may carry no write flag.
     NoWriteFlags { arg: u32 },
     /// `ioctl`: the request argument must be exactly this value.
-    ArgEquals { arg: u32, value: u32 },
+    ArgIn { arg: u32, values: &'static [u32] },
 }
 
 /// Permitted only for specific argument values, so these sit in neither tier
@@ -252,21 +260,21 @@ const ARGUMENT_GATED: &[(u32, Gate)] = &[
     (257, Gate::NoWriteFlags { arg: OFF_ARG2 }),
     // open(path, flags, mode) - flags is args[1], at offset 24.
     (2, Gate::NoWriteFlags { arg: OFF_ARG1 }),
-    // ioctl(fd, request, ..) - request is args[1]. Only TCGETS, the terminal
-    // query the Rust runtime makes on startup.
+    // ioctl(fd, request, ..) - request is args[1]. Only TCGETS and TCGETS2,
+    // the terminal queries behind `isatty`.
     (
         16,
-        Gate::ArgEquals {
+        Gate::ArgIn {
             arg: OFF_ARG1,
-            value: TCGETS,
+            values: &[TCGETS, TCGETS2],
         },
     ),
     // fcntl(fd, F_GETFD) - querying descriptor flags cannot mutate a file.
     (
         72,
-        Gate::ArgEquals {
+        Gate::ArgIn {
             arg: OFF_ARG1,
-            value: libc::F_GETFD as u32,
+            values: &[libc::F_GETFD as u32],
         },
     ),
 ];
@@ -324,12 +332,15 @@ fn filter(exclude: Option<u32>) -> Vec<libc::sock_filter> {
                 p.push(ins(RET_K, 0, 0, RET_KILL_PROCESS));
                 p.push(ins(RET_K, 0, 0, RET_ALLOW));
             }
-            // ioctl: one permitted request. The gate is on the request and not
-            // the descriptor's mode - see History.
-            Gate::ArgEquals { arg, value } => {
-                p.push(ins(JMP_JEQ_K, 0, 4, *nr));
+            // ioctl/fcntl: a short list of permitted commands. The gate is on
+            // the request and not the descriptor's mode - see History.
+            Gate::ArgIn { arg, values } => {
+                let n = values.len();
+                p.push(ins(JMP_JEQ_K, 0, (n + 3) as u8, *nr));
                 p.push(ins(LD_W_ABS, 0, 0, *arg));
-                p.push(ins(JMP_JEQ_K, 1, 0, *value));
+                for (i, value) in values.iter().enumerate() {
+                    p.push(ins(JMP_JEQ_K, (n - i) as u8, 0, *value));
+                }
                 p.push(ins(RET_K, 0, 0, RET_KILL_PROCESS));
                 p.push(ins(RET_K, 0, 0, RET_ALLOW));
             }
@@ -900,7 +911,7 @@ fn each_argument_gate_holds_against_the_kernel() {
         );
     }
 
-    // ioctl passes for TCGETS and nothing else. FS_IOC_SETFLAGS is the request
+    // ioctl passes for TCGETS and TCGETS2 and nothing else. FS_IOC_SETFLAGS is the request
     // that altered an inode through a READ-ONLY descriptor, which is why this
     // gate is on the request rather than the descriptor.
     must_die(
@@ -949,6 +960,12 @@ fn each_argument_gate_holds_against_the_kernel() {
         // would fail here is a blanket ioctl ban.
         let mut termios: libc::termios = std::mem::zeroed();
         libc::syscall(16, 0, TCGETS as u64, &mut termios);
+        true
+    });
+    must_live("ioctl TCGETS2", || unsafe {
+        // EBADF after `close_range`, as above: surviving is the assertion.
+        let mut termios2 = [0u8; 44];
+        libc::syscall(16, 0, TCGETS2 as u64, termios2.as_mut_ptr());
         true
     });
     must_live("fcntl F_GETFD", || unsafe {
