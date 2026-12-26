@@ -10,6 +10,7 @@ This release changes only release tooling. Verification behavior and the API are
 
 - The release workflow builds the macOS wheels on `macos-15`. GitHub retired the `macos-14` runner image on 2026-11-02, so the 1.11.0 macOS wheel jobs were cancelled and PyPI, which needs every wheel, did not publish.
 - Release recovery expects the full set of seven wheels. Its first artifact check still required five, the count from before the musllinux wheels, while its final inventory check required seven, so no recovery could pass both.
+- Release recovery publishes the GitHub release only after PyPI shows the complete artifact set and npm recovery succeeded. It accepted a partial PyPI set, and it published the GitHub release before it checked the npm outcome.
 
 ### Changed
 

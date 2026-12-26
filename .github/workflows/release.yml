@@ -1672,16 +1672,24 @@ jobs:
               --silent --show-error --fail --retry 3 --retry-all-errors \
               --output "$response" \
               "https://pypi.org/pypi/encypher-c2pa/$RELEASE_VERSION/json" &&
-              python3 .github/scripts/verify_pypi_artifacts.py \
-                --metadata "$response" --artifacts dist/python; then
-              echo "PyPI contains the complete exact recovered artifact set"
-              exit 0
+              state=$(python3 .github/scripts/verify_pypi_artifacts.py \
+                --metadata "$response" --artifacts dist/python); then
+              # The verifier exits 0 for an exact subset too. Only the
+              # complete set may release the GitHub assets.
+              if [ "$state" = complete ]; then
+                echo "PyPI contains the complete exact recovered artifact set"
+                exit 0
+              fi
+              echo "PyPI comparison state: $state; retrying"
             fi
             sleep 10
           done
           echo "complete Python package did not become visible" >&2
           exit 1
       - name: Publish the exact GitHub release assets
+        # npm recovery continues on error so PyPI is still attempted. The
+        # GitHub release must not publish while npm is missing.
+        if: steps.npm-recovery.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
