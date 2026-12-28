@@ -32,8 +32,20 @@ class VerifyNpmPackageTests(unittest.TestCase):
     def test_npm_12_array_answer_matches(self):
         verify_package([record(integrity=INTEGRITY, shasum=SHASUM)], TARBALL, "1.2.3")
 
-    def test_shasum_alone_is_enough(self):
-        verify_package(record(shasum=SHASUM), TARBALL, "1.2.3")
+    def test_integrity_without_shasum_matches(self):
+        verify_package(record(integrity=INTEGRITY), TARBALL, "1.2.3")
+
+    def test_matching_shasum_without_integrity_fails(self):
+        for answer in (record(shasum=SHASUM), [record(shasum=SHASUM)]):
+            with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+                verify_package(answer, TARBALL, "1.2.3")
+
+    def test_malformed_digest_beside_a_matching_one_fails(self):
+        for malformed in ([], {}, "", 0, False):
+            with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+                verify_package(record(integrity=malformed, shasum=SHASUM), TARBALL, "1.2.3")
+            with self.assertRaisesRegex(ValueError, "shasum mismatch"):
+                verify_package(record(integrity=INTEGRITY, shasum=malformed), TARBALL, "1.2.3")
 
     def test_other_bytes_under_the_same_version_fail(self):
         with self.assertRaisesRegex(ValueError, "integrity mismatch"):
@@ -48,7 +60,7 @@ class VerifyNpmPackageTests(unittest.TestCase):
             verify_package(record(version="1.2.4", integrity=INTEGRITY), TARBALL, "1.2.3")
 
     def test_record_without_digests_fails(self):
-        with self.assertRaisesRegex(ValueError, "neither"):
+        with self.assertRaisesRegex(ValueError, "integrity mismatch"):
             verify_package(record(), TARBALL, "1.2.3")
 
     def test_several_or_no_records_fail(self):

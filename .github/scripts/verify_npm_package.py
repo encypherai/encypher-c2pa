@@ -40,12 +40,12 @@ def verify_package(metadata: Any, tarball: bytes, version: str) -> None:
     shasum = hashlib.sha1(tarball).hexdigest()
     remote_integrity = dist.get("integrity")
     remote_shasum = dist.get("shasum")
-    if not remote_integrity and not remote_shasum:
-        raise ValueError("npm returned neither dist.integrity nor dist.shasum")
-    if remote_integrity and remote_integrity != integrity:
-        raise ValueError(f"npm integrity mismatch: {remote_integrity} != {integrity}")
-    if remote_shasum and remote_shasum != shasum:
-        raise ValueError(f"npm shasum mismatch: {remote_shasum} != {shasum}")
+    # SHA-512 integrity is required. A SHA-1 shasum alone proves too little,
+    # and one that is present must agree as well.
+    if remote_integrity != integrity:
+        raise ValueError(f"npm integrity mismatch: {remote_integrity!r} != {integrity!r}")
+    if remote_shasum is not None and remote_shasum != shasum:
+        raise ValueError(f"npm shasum mismatch: {remote_shasum!r} != {shasum!r}")
 
 
 def main() -> int:
@@ -60,5 +60,5 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, json.JSONDecodeError) as error:
+    except (OSError, ValueError) as error:
         raise SystemExit(f"npm package comparison failed: {error}")
