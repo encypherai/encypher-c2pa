@@ -1137,32 +1137,8 @@ jobs:
           }
           error_file=$(mktemp)
           if published=$(npm view "$name@$version" --json 2>"$error_file"); then
-            node -e '
-              const crypto = require("crypto");
-              const fs = require("fs");
-              const path = process.argv[1];
-              const metadata = JSON.parse(fs.readFileSync(0, "utf8"));
-              if (metadata.version !== process.argv[2]) {
-                throw new Error(`npm returned unexpected version: ${metadata.version}`);
-              }
-              const bytes = fs.readFileSync(path);
-              const integrity = `sha512-${crypto.createHash("sha512").update(bytes).digest("base64")}`;
-              const shasum = crypto.createHash("sha1").update(bytes).digest("hex");
-              if (metadata.dist?.integrity) {
-                if (metadata.dist.integrity !== integrity) {
-                  throw new Error(`npm integrity mismatch: ${metadata.dist.integrity} != ${integrity}`);
-                }
-              } else if (metadata.dist?.shasum) {
-                if (metadata.dist.shasum !== shasum) {
-                  throw new Error(`npm shasum mismatch: ${metadata.dist.shasum} != ${shasum}`);
-                }
-              } else {
-                throw new Error("npm returned neither dist.integrity nor dist.shasum");
-              }
-              if (metadata.dist?.shasum && metadata.dist.shasum !== shasum) {
-                throw new Error(`npm shasum mismatch: ${metadata.dist.shasum} != ${shasum}`);
-              }
-            ' "$tarball" "$version" <<<"$published"
+            python3 .github/scripts/verify_npm_package.py \
+              --tarball "$tarball" --version "$version" <<<"$published"
             rm -f "$error_file"
             echo "$name@$version is already published with matching package bytes"
             exit 0
@@ -1439,7 +1415,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: .release-tools
-          sparse-checkout: .github/scripts/verify_release_checkpoint.py
+          sparse-checkout: |
+            .github/scripts/verify_release_checkpoint.py
+            .github/scripts/verify_npm_package.py
           sparse-checkout-cone-mode: false
       - name: Verify the immutable release checkpoint and source run
         env:
@@ -1647,19 +1625,10 @@ jobs:
           verify_npm() {
             local metadata
             metadata=$(npm view "$name@$RELEASE_VERSION" --json 2>/dev/null) || return 1
-            node -e '
-            const crypto = require("crypto");
-            const fs = require("fs");
-            const metadata = JSON.parse(fs.readFileSync(0, "utf8"));
-            const bytes = fs.readFileSync(process.argv[1]);
-            const integrity = `sha512-${crypto.createHash("sha512").update(bytes).digest("base64")}`;
-            if (
-              metadata.version !== process.argv[2] ||
-              metadata.dist?.integrity !== integrity
-            ) {
-              throw new Error("npm registry metadata does not match the recovered tarball");
-            }
-            ' "$tarball" "$RELEASE_VERSION" <<<"$metadata"
+            # The checkout at the root is the release tag, which may predate
+            # this script. The workflow commit's copy is the one that runs.
+            python3 .release-tools/.github/scripts/verify_npm_package.py \
+              --tarball "$tarball" --version "$RELEASE_VERSION" <<<"$metadata"
           }
           if verify_npm; then
             echo "$name@$RELEASE_VERSION already matches the recovered tarball"

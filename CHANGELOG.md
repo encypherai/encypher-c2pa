@@ -4,6 +4,10 @@ All notable changes to this project are recorded here.
 
 ## Unreleased
 
+### Fixed
+
+- The release workflow recognizes a browser package that npm already holds. npm 12 answers a query for one exact version with a one-element list, and the workflow read that answer as a single record. The check therefore failed for a package with identical bytes, and release recovery tried to publish over it and stopped before the GitHub release. The publish job and release recovery now share one tested check that accepts both answer shapes. Verification behavior and the API are unchanged.
+
 ### Changed
 
 - The release workflow publishes to crates.io through trusted publishing. The workflow proves its identity to crates.io and receives a token that expires after 30 minutes, so a release requires no stored registry token for crates.io, PyPI or npm. The `CARGO_REGISTRY_TOKEN` secret is no longer read. Verification behavior and the API are unchanged.
