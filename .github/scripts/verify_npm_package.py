@@ -37,15 +37,16 @@ def verify_package(metadata: Any, tarball: bytes, version: str) -> None:
     dist = record.get("dist")
     dist = dist if isinstance(dist, dict) else {}
     integrity = "sha512-" + base64.b64encode(hashlib.sha512(tarball).digest()).decode("ascii")
-    shasum = hashlib.sha1(tarball).hexdigest()
     remote_integrity = dist.get("integrity")
     remote_shasum = dist.get("shasum")
     # SHA-512 integrity is required. A SHA-1 shasum alone proves too little,
     # and one that is present must agree as well.
     if remote_integrity != integrity:
         raise ValueError(f"npm integrity mismatch: {remote_integrity!r} != {integrity!r}")
-    if remote_shasum is not None and remote_shasum != shasum:
-        raise ValueError(f"npm shasum mismatch: {remote_shasum!r} != {shasum!r}")
+    if remote_shasum is not None:
+        shasum = hashlib.sha1(tarball).hexdigest()
+        if remote_shasum != shasum:
+            raise ValueError(f"npm shasum mismatch: {remote_shasum!r} != {shasum!r}")
 
 
 def main() -> int:

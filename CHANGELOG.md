@@ -6,7 +6,7 @@ All notable changes to this project are recorded here.
 
 ### Fixed
 
-- The release workflow recognizes a browser package that npm already holds. npm 12 answers a query for one exact version with a one-element list, and the workflow read that answer as a single record. The check therefore failed for a package with identical bytes, and release recovery tried to publish over it and stopped before the GitHub release. The publish job and release recovery now share one tested check that accepts both answer shapes. The check requires the registry's SHA-512 integrity value to match in both jobs; the publish job used to accept a matching SHA-1 checksum when npm returned no integrity value. Verification behavior and the API are unchanged.
+- The release workflow recognizes a browser package that npm already holds. npm 12 answers a query for one exact version with a one-element list, and the workflow read that answer as a single record. The check therefore failed for a package with identical bytes, and release recovery tried to publish over it and stopped before the GitHub release. The publish job and release recovery now share one tested check that accepts both answer shapes. The check requires the registry's SHA-512 integrity value to match in both jobs; the publish job used to accept a matching SHA-1 checksum when npm returned no integrity value. The library's verification behavior and API are unchanged.
 
 ### Changed
 
